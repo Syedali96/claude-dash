@@ -39,8 +39,12 @@ export type CatPose = "warn" | "limp";
 export const CAT = { id: 30, name: "cat", x: 504, y: 216, w: 64, h: 64, z: 50 } as const;
 
 const PACE = ImuReportPace.P1000; // slowest the glasses offer: about one reading a second
-const TILT_X = -0.3; // head pitched down past this counts as slouching (a quick glance down doesn't)
+const TILT_X = -0.3; // slouch line when we don't know your upright head angle yet
+const SLOUCH_DROP = 0.22; // this far below your own upright angle counts as slouching
 const EXIT_MARGIN = 0.08; // must come back up this much past the line to count as fixed
+const BASE_WINDOW_MS = 15 * 60_000; // learn "upright" from the last 15 minutes of readings
+const BASE_MIN_SAMPLES = 20;
+const STALE_MS = 60_000; // no fresh reading for this long: we can't tell, so no cat
 const EMA_ALPHA = 0.5;
 const WARN_MS = 45_000; // "!" after this long slouching
 const LIMP_MS = 120_000; // limp after this long
@@ -48,6 +52,8 @@ const QUIET_MS = 10 * 60_000; // after you sit up, no new cat for this long
 const REARM_MS = 20_000; // no readings for this long: ask for them again (they stop while you hold still, too)
 
 let latestX: number | null = null;
+let history: { at: number; x: number }[] = []; // recent smoothed readings, to learn your upright angle
+let lastLog = 0;
 let lastSampleAt = 0;
 let smoothedX: number | null = null;
 let engaged = false;
@@ -119,11 +125,17 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
     if (enabled && foreground && (!armed || (now - Math.max(lastSampleAt, lastArm) > REARM_MS))) void arm(bridge, true);
   }
 
-  if (enabled && latestX !== null) {
-    smoothedX = smoothedX === null ? latestX : smoothedX * (1 - EMA_ALPHA) + latestX * EMA_ALPHA;
-    if (!engaged && smoothedX <= TILT_X) engaged = true;
-    else if (engaged && smoothedX > TILT_X + EXIT_MARGIN) engaged = false;
+  const fresh = latestX !== null && now - lastSampleAt < STALE_MS;
+  if (enabled && fresh) {
+    smoothedX = smoothedX === null ? latestX! : smoothedX * (1 - EMA_ALPHA) + latestX! * EMA_ALPHA;
+    const line = slouchLine(now, smoothedX);
+    if (!engaged && smoothedX <= line) engaged = true;
+    else if (engaged && smoothedX > line + EXIT_MARGIN) engaged = false;
     holdMs = engaged ? holdMs + dt : 0;
+    if (now - lastLog > 30_000) {
+      lastLog = now;
+      console.log(`[posture] x=${smoothedX.toFixed(2)} upright=${upright()?.toFixed(2) ?? "?"} line=${line.toFixed(2)} slouching=${engaged} held=${Math.round(holdMs / 1000)}s`);
+    }
   } else {
     engaged = false;
     holdMs = 0;
@@ -140,6 +152,25 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
   const changed = next !== pose;
   pose = next;
   return changed;
+}
+
+/**
+ * Your own upright head angle: a high point of your recent readings (people wear the glasses
+ * at different angles, so a fixed number made some good postures count as slouching).
+ */
+function upright(): number | null {
+  if (history.length < BASE_MIN_SAMPLES) return null;
+  const xs = history.map((h) => h.x).sort((a, b) => a - b);
+  return xs[Math.floor(xs.length * 0.85)];
+}
+
+/** Record a reading and return the angle below which you count as slouching. */
+function slouchLine(now: number, x: number): number {
+  history.push({ at: now, x });
+  while (history.length && now - history[0].at > BASE_WINDOW_MS) history.shift();
+  const up = upright();
+  // Never stricter than the old fixed line, so a glance down still doesn't count.
+  return up === null ? TILT_X : Math.min(TILT_X, up - SLOUCH_DROP);
 }
 
 /** Forget what the glasses show (after a full rebuild the image box starts empty). */
