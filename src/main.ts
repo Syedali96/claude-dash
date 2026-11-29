@@ -491,6 +491,7 @@ async function stopRecording() {
     form.set("audio", new Blob([audio], { type: "application/octet-stream" }), "set.pcm");
     form.set("today", JSON.stringify(today.map(({ exercise, weight, unit, reps }) => ({ exercise, weight, unit, reps }))));
     form.set("known", JSON.stringify(knownExercises()));
+    form.set("previous", JSON.stringify(previousSet()));
     const res = await api<{ text: string; command: GymCommand }>(st.settings, "/api/gym/command", { method: "POST", body: form });
     await runGymCommand(res.command, res.text, today);
   } catch (e) {
@@ -508,6 +509,12 @@ type GymCommand =
   | { action: "finish" }
   | { action: "query"; exercise: string }
   | { action: "none" };
+
+/** The last set you logged on any day, so "same workout, 80 kg, 8 reps" knows the lift. */
+function previousSet() {
+  const s = st.gym.sets[st.gym.sets.length - 1];
+  return s ? { exercise: s.exercise, weight: s.weight, unit: s.unit, reps: s.reps } : null;
+}
 
 /** Every exercise name you've logged, most recent first (so the server reuses your names). */
 function knownExercises(): string[] {
@@ -652,7 +659,7 @@ async function gymDevTest() {
     const today = sessionSets(st);
     const res = await api<{ text: string; command: GymCommand }>(st.settings, "/api/gym/command", {
       method: "POST",
-      body: JSON.stringify({ text, today: today.map(({ exercise, weight, unit, reps }) => ({ exercise, weight, unit, reps })), known: knownExercises() }),
+      body: JSON.stringify({ text, today: today.map(({ exercise, weight, unit, reps }) => ({ exercise, weight, unit, reps })), known: knownExercises(), previous: previousSet() }),
     });
     await runGymCommand(res.command, res.text, today);
     await new Promise((r) => setTimeout(r, 50)); // distinct timestamps

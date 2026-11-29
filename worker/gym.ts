@@ -76,7 +76,7 @@ const SCHEMA = {
 };
 
 async function claudeParse(env: Env, text: string): Promise<GymSet | null> {
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, timeout: 20_000, maxRetries: 1 });
   const response = await client.beta.messages.create({
     model: "claude-opus-5-5",
     max_tokens: 1000,
@@ -120,12 +120,15 @@ interface CommandRequest {
   text?: string; // typed (for testing)
   today?: GymSet[]; // today's sets, oldest first
   known?: string[]; // every exercise name in your history
+  previous?: GymSet | null; // the last set you logged (any day), for "same workout, 80 kg, 8 reps"
 }
 
 const FINISH = /\b(workout(?:'s| is)? (?:complete|done|finished|over)|(?:i'?m|i am) (?:all )?done|end(?:ing)? (?:the |my )?workout|finish(?:ed)? (?:the |my )?workout|that'?s (?:it|a wrap)(?: for (?:today|the day))?|done for (?:today|the day)|wrap (?:it )?up|session (?:complete|done|over))\b/;
 const UNDO = /^(?:undo(?: that| it)?|cancel(?: that| it| the last(?: set)?)?|scratch that|delete (?:that|it|the last(?: set)?)|remove (?:that|it|the last(?: set)?)|never ?mind|take that back|oops|that was wrong)$/;
 const QUESTION = /^(what|whats|what's|how|when|which|should|where)\b|\b(last time|what did i|should i start|remind me)\b|\?$/;
-const EDIT_WORDS = /\b(cancel|delete|remove|undo|scratch|change|fix|make (?:that|it)|actually|instead|wrong|should be|update|edit|correct)\b/;
+// "same workout", "again", "one more", "another set": the lift (and maybe the numbers) come from the previous set.
+const SAME_WORDS = /\b(same|again|another|one more|repeat|ditto|as before|previous|last (?:one|exercise|lift|workout))\b/;
+const EDIT_WORDS = /\b(that was|it was|that should|cancel|delete|remove|undo|scratch|change|fix|make (?:that|it)|actually|instead|wrong|should be|update|edit|correct)\b/;
 
 const COMMAND_SCHEMA = {
   type: "object",
@@ -141,9 +144,11 @@ const COMMAND_SCHEMA = {
   additionalProperties: false,
 };
 
-async function claudeCommand(env: Env, text: string, today: GymSet[], known: string[]): Promise<GymCommand> {
-  const list = today.map((s, i) => `${i + 1}. ${s.exercise} ${s.weight ? `${s.weight}${s.unit} x ${s.reps}` : `${s.reps} reps`}`).join("\n") || "(no sets yet)";
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+const fmt = (s: GymSet) => `${s.exercise} ${s.weight ? `${s.weight}${s.unit} x ${s.reps}` : `${s.reps} reps`}`;
+
+async function claudeCommand(env: Env, text: string, today: GymSet[], known: string[], previous: GymSet | null): Promise<GymCommand> {
+  const list = today.map((s, i) => `${i + 1}. ${fmt(s)}`).join("\n") || "(no sets yet)";
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, timeout: 20_000, maxRetries: 1 });
   const response = await client.beta.messages.create({
     model: "claude-opus-5-5",
     max_tokens: 1000,
@@ -152,7 +157,9 @@ async function claudeCommand(env: Env, text: string, today: GymSet[], known: str
     fallbacks: "default",
     system:
       "You run a voice gym log. The sentence came from speech-to-text, so allow for mis-hearings. Decide what the lifter wants:\n" +
-      "- log: a new set. Use a short, standard exercise name in Title Case; if it is the same lift as one of the known names, use that exact known name. Weight 0 for bodyweight. Unit lb unless kilos are said.\n" +
+      "- log: a new set. If they don't name an exercise, or refer back to it (\"same workout\", \"same exercise\", \"again\", \"one more\", \"another set\"), use the previous set's exact exercise name. " +
+      "Any number they don't say copies from the previous set (\"same weight, 10 reps\" keeps the weight; \"another one\" repeats the whole set). " +
+      "A new number said after \"same workout\" is a NEW set, not an edit. Otherwise use a short, standard exercise name in Title Case; if it is the same lift as one of the known names, use that exact known name. Weight 0 for bodyweight. Unit lb unless kilos are said.\n" +
       "- undo: remove the most recent set (\"cancel that\", \"scratch that\", \"delete the last one\").\n" +
       "- delete: remove a specific earlier set (\"delete my second bench set\"). Set target to its number in today's list.\n" +
       "- edit: fix a set (\"that was 10 reps\", \"change my last squat to 225\"). Target its number; -1 for fields that stay the same; exercise empty unless renamed.\n" +
@@ -160,7 +167,7 @@ async function claudeCommand(env: Env, text: string, today: GymSet[], known: str
       "- query: a question about an exercise's history or where to start (\"what was my last bench?\", \"what should I start squats at?\"). Set exercise, using the known name when it's the same lift.\n" +
       "- none: anything else.\n" +
       "\"Last\" or \"that\" means the most recent matching set.",
-    messages: [{ role: "user", content: `Today's sets:\n${list}\n\nKnown exercise names: ${known.join(", ") || "(none)"}\n\nThey said: "${text}"` }],
+    messages: [{ role: "user", content: `Today's sets:\n${list}\n\nPrevious set: ${previous ? fmt(previous) : "(none)"}\n\nKnown exercise names: ${known.join(", ") || "(none)"}\n\nThey said: "${text}"` }],
   });
   if (response.stop_reason === "refusal") return { action: "none" };
   const o = JSON.parse(response.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("")) as {
@@ -193,7 +200,7 @@ async function claudeCommand(env: Env, text: string, today: GymSet[], known: str
 
 /** Ask Claude whether a new name is a lift you've already logged under another name. */
 async function matchKnown(env: Env, name: string, known: string[]): Promise<string> {
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, timeout: 20_000, maxRetries: 1 });
   const response = await client.beta.messages.create({
     model: "claude-opus-5-5",
     max_tokens: 500,
@@ -226,6 +233,7 @@ async function readCommand(req: Request): Promise<{ body: CommandRequest; pcm: U
       text: String(form.get("text") ?? ""),
       today: JSON.parse(String(form.get("today") || "[]")) as GymSet[],
       known: JSON.parse(String(form.get("known") || "[]")) as string[],
+      previous: JSON.parse(String(form.get("previous") || "null")) as GymSet | null,
     },
     pcm: audio && typeof audio !== "string" ? new Uint8Array(await audio.arrayBuffer()) : null,
   };
@@ -235,18 +243,19 @@ export async function gymCommand(req: Request, env: Env): Promise<{ text: string
   const { body, pcm } = await readCommand(req);
   const today = body.today ?? [];
   const known = [...new Set(body.known ?? [])].slice(0, 200);
+  const previous = today[today.length - 1] ?? body.previous ?? null;
   let text = body.text?.trim() ?? "";
   if (!text && pcm) {
     if (!env.GROQ_API_KEY) throw new Error("Groq key missing on the server.");
     if (pcm.length < SAMPLE_RATE * 2 * 0.3) return { text: "", command: { action: "none" } };
-    text = await transcribe(env, pcm, "Gym log. Bench press, 185 pounds, 8 reps. Cancel that. Delete my second squat set. Workout complete.");
+    text = await transcribe(env, pcm, "Gym log. Bench press, 185 pounds, 8 reps. Same workout, 80 kilos, 8 reps. Cancel that. Delete my second squat set. Workout complete.");
   }
   if (!text) return { text, command: { action: "none" } };
 
   const t = text.toLowerCase().replace(/[,.!]/g, " ").replace(/\s+/g, " ").trim();
   if (FINISH.test(t)) return { text, command: { action: "finish" } };
   if (UNDO.test(t.replace(/\?/g, "").trim())) return { text, command: today.length ? { action: "undo" } : { action: "none" } };
-  if (!EDIT_WORDS.test(t) && !QUESTION.test(t)) {
+  if (!EDIT_WORDS.test(t) && !QUESTION.test(t) && !SAME_WORDS.test(t)) {
     const set = quickParse(text);
     if (set) {
       let exercise = canonicalName(set.exercise, known);
@@ -257,5 +266,5 @@ export async function gymCommand(req: Request, env: Env): Promise<{ text: string
       return { text, command: { action: "log", set: { ...set, exercise } } };
     }
   }
-  return { text, command: await claudeCommand(env, text, today, known) };
+  return { text, command: await claudeCommand(env, text, today, known, previous) };
 }
