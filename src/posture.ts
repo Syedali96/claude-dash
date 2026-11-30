@@ -1,7 +1,7 @@
 // Posture cat: a small cat that pops up in the bottom-right corner when you slouch.
 // It watches head tilt from the glasses' motion sensor (IMU), so it needs no camera,
-// mic or network. Head down for a while = cat with "!", longer = cat goes limp,
-// head up = cat disappears.
+// mic or network. Head down for 2 minutes = cat with "!" for 10 seconds, then no cat for
+// 30 minutes whatever you do. Sitting up resets the 2-minute count.
 //
 // The detection and the cat drawings come from Posture Cat by Kansai Takako
 // (github.com/unicco/even-g2-posture), MIT License:
@@ -42,13 +42,13 @@ const PACE = ImuReportPace.P1000; // slowest the glasses offer: about one readin
 const TILT_X = -0.3; // slouch line when we don't know your upright head angle yet
 const SLOUCH_DROP = 0.22; // this far below your own upright angle counts as slouching
 const EXIT_MARGIN = 0.08; // must come back up this much past the line to count as fixed
-const BASE_WINDOW_MS = 15 * 60_000; // learn "upright" from the last 15 minutes of readings
+const BASE_WINDOW_MS = 60 * 60_000; // learn "upright" from the last hour of readings
 const BASE_MIN_SAMPLES = 20;
 const STALE_MS = 60_000; // no fresh reading for this long: we can't tell, so no cat
 const EMA_ALPHA = 0.5;
-const WARN_MS = 45_000; // "!" after this long slouching
-const LIMP_MS = 120_000; // limp after this long
-const QUIET_MS = 10 * 60_000; // after you sit up, no new cat for this long
+const WARN_MS = 120_000; // the cat appears after this long slouching
+const SHOW_MS = 10_000; // ...stays this long, then leaves even if you're still slouching
+const QUIET_MS = 30 * 60_000; // and won't come back for this long
 const REARM_MS = 20_000; // no readings for this long: ask for them again (they stop while you hold still, too)
 
 let latestX: number | null = null;
@@ -64,6 +64,7 @@ let armed = false;
 let foreground = true;
 let pose: CatPose | null = null;
 let quietUntil = 0; // no new pop-up before this time
+let shownAt = 0; // when the current pop-up appeared
 let sentPose: CatPose | null = null;
 let sending = false;
 const pngs: Partial<Record<CatPose, Uint8Array>> = {};
@@ -141,12 +142,17 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
     holdMs = 0;
   }
 
+  // A short nudge: show for a few seconds, then rest for a long while whatever you do.
   let next: CatPose | null = null;
-  if (holdMs >= LIMP_MS) next = "limp";
-  else if (holdMs >= WARN_MS) next = "warn";
-  // You sat up after the cat showed: give it a rest before the next one.
-  if (pose && !next) quietUntil = now + QUIET_MS;
-  if (!pose && now < quietUntil) next = null; // still resting (a cat already showing can still go limp)
+  if (holdMs >= WARN_MS && now >= quietUntil) {
+    if (!shownAt) shownAt = now;
+    if (now - shownAt < SHOW_MS) next = "warn";
+  }
+  if (shownAt && !next) {
+    quietUntil = now + QUIET_MS;
+    shownAt = 0;
+    holdMs = 0;
+  }
   if (!allowed) next = null; // keep timing, just don't show it
 
   const changed = next !== pose;
@@ -161,7 +167,7 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
 function upright(): number | null {
   if (history.length < BASE_MIN_SAMPLES) return null;
   const xs = history.map((h) => h.x).sort((a, b) => a - b);
-  return xs[Math.floor(xs.length * 0.85)];
+  return xs[Math.floor(xs.length * 0.9)];
 }
 
 /** Record a reading and return the angle below which you count as slouching. */
@@ -200,7 +206,7 @@ export function devTest(which: string | null) {
   if (!which) return;
   latestX = -0.5;
   lastSampleAt = Date.now();
-  holdMs = which === "limp" ? LIMP_MS : WARN_MS;
+  holdMs = WARN_MS;
   engaged = true;
   smoothedX = -0.5;
 }
