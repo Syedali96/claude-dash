@@ -1,7 +1,7 @@
 // Posture cat: a small cat that pops up in the bottom-right corner when you slouch.
 // It watches head tilt from the glasses' motion sensor (IMU), so it needs no camera,
-// mic or network. Head down for a while = cat with "!", longer = cat goes limp,
-// head up = cat disappears.
+// mic or network. Head down for 2 minutes = cat with "!" for 10 seconds, then no cat for
+// 30 minutes whatever you do. Sitting up resets the 2-minute count.
 //
 // The detection and the cat drawings come from Posture Cat by Kansai Takako
 // (github.com/unicco/even-g2-posture), MIT License:
@@ -39,15 +39,21 @@ export type CatPose = "warn" | "limp";
 export const CAT = { id: 30, name: "cat", x: 504, y: 216, w: 64, h: 64, z: 50 } as const;
 
 const PACE = ImuReportPace.P1000; // slowest the glasses offer: about one reading a second
-const TILT_X = -0.3; // head pitched down past this counts as slouching (a quick glance down doesn't)
+const TILT_X = -0.3; // slouch line when we don't know your upright head angle yet
+const SLOUCH_DROP = 0.22; // this far below your own upright angle counts as slouching
 const EXIT_MARGIN = 0.08; // must come back up this much past the line to count as fixed
+const BASE_WINDOW_MS = 60 * 60_000; // learn "upright" from the last hour of readings
+const BASE_MIN_SAMPLES = 20;
+const STALE_MS = 60_000; // no fresh reading for this long: we can't tell, so no cat
 const EMA_ALPHA = 0.5;
-const WARN_MS = 45_000; // "!" after this long slouching
-const LIMP_MS = 120_000; // limp after this long
-const QUIET_MS = 10 * 60_000; // after you sit up, no new cat for this long
+const WARN_MS = 120_000; // the cat appears after this long slouching
+const SHOW_MS = 10_000; // ...stays this long, then leaves even if you're still slouching
+const QUIET_MS = 30 * 60_000; // and won't come back for this long
 const REARM_MS = 20_000; // no readings for this long: ask for them again (they stop while you hold still, too)
 
 let latestX: number | null = null;
+let history: { at: number; x: number }[] = []; // recent smoothed readings, to learn your upright angle
+let lastLog = 0;
 let lastSampleAt = 0;
 let smoothedX: number | null = null;
 let engaged = false;
@@ -58,6 +64,7 @@ let armed = false;
 let foreground = true;
 let pose: CatPose | null = null;
 let quietUntil = 0; // no new pop-up before this time
+let shownAt = 0; // when the current pop-up appeared
 let sentPose: CatPose | null = null;
 let sending = false;
 const pngs: Partial<Record<CatPose, Uint8Array>> = {};
@@ -119,27 +126,57 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
     if (enabled && foreground && (!armed || (now - Math.max(lastSampleAt, lastArm) > REARM_MS))) void arm(bridge, true);
   }
 
-  if (enabled && latestX !== null) {
-    smoothedX = smoothedX === null ? latestX : smoothedX * (1 - EMA_ALPHA) + latestX * EMA_ALPHA;
-    if (!engaged && smoothedX <= TILT_X) engaged = true;
-    else if (engaged && smoothedX > TILT_X + EXIT_MARGIN) engaged = false;
+  const fresh = latestX !== null && now - lastSampleAt < STALE_MS;
+  if (enabled && fresh) {
+    smoothedX = smoothedX === null ? latestX! : smoothedX * (1 - EMA_ALPHA) + latestX! * EMA_ALPHA;
+    const line = slouchLine(now, smoothedX);
+    if (!engaged && smoothedX <= line) engaged = true;
+    else if (engaged && smoothedX > line + EXIT_MARGIN) engaged = false;
     holdMs = engaged ? holdMs + dt : 0;
+    if (now - lastLog > 30_000) {
+      lastLog = now;
+      console.log(`[posture] x=${smoothedX.toFixed(2)} upright=${upright()?.toFixed(2) ?? "?"} line=${line.toFixed(2)} slouching=${engaged} held=${Math.round(holdMs / 1000)}s`);
+    }
   } else {
     engaged = false;
     holdMs = 0;
   }
 
+  // A short nudge: show for a few seconds, then rest for a long while whatever you do.
   let next: CatPose | null = null;
-  if (holdMs >= LIMP_MS) next = "limp";
-  else if (holdMs >= WARN_MS) next = "warn";
-  // You sat up after the cat showed: give it a rest before the next one.
-  if (pose && !next) quietUntil = now + QUIET_MS;
-  if (!pose && now < quietUntil) next = null; // still resting (a cat already showing can still go limp)
+  if (holdMs >= WARN_MS && now >= quietUntil && (allowed || shownAt)) { // wait to start the 10 s until it can be seen
+    if (!shownAt) shownAt = now;
+    if (now - shownAt < SHOW_MS) next = "warn";
+  }
+  if (shownAt && !next) {
+    quietUntil = now + QUIET_MS;
+    shownAt = 0;
+    holdMs = 0;
+  }
   if (!allowed) next = null; // keep timing, just don't show it
 
   const changed = next !== pose;
   pose = next;
   return changed;
+}
+
+/**
+ * Your own upright head angle: a high point of your recent readings (people wear the glasses
+ * at different angles, so a fixed number made some good postures count as slouching).
+ */
+function upright(): number | null {
+  if (history.length < BASE_MIN_SAMPLES) return null;
+  const xs = history.map((h) => h.x).sort((a, b) => a - b);
+  return xs[Math.floor(xs.length * 0.9)];
+}
+
+/** Record a reading and return the angle below which you count as slouching. */
+function slouchLine(now: number, x: number): number {
+  history.push({ at: now, x });
+  while (history.length && now - history[0].at > BASE_WINDOW_MS) history.shift();
+  const up = upright();
+  // Never stricter than the old fixed line, so a glance down still doesn't count.
+  return up === null ? TILT_X : Math.min(TILT_X, up - SLOUCH_DROP);
 }
 
 /** Forget what the glasses show (after a full rebuild the image box starts empty). */
@@ -169,7 +206,7 @@ export function devTest(which: string | null) {
   if (!which) return;
   latestX = -0.5;
   lastSampleAt = Date.now();
-  holdMs = which === "limp" ? LIMP_MS : WARN_MS;
+  holdMs = WARN_MS;
   engaged = true;
   smoothedX = -0.5;
 }
