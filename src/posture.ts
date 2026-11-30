@@ -144,7 +144,7 @@ export function tick(bridge: EvenAppBridge | null, enabled: boolean, allowed: bo
 
   // A short nudge: show for a few seconds, then rest for a long while whatever you do.
   let next: CatPose | null = null;
-  if (holdMs >= WARN_MS && now >= quietUntil) {
+  if (holdMs >= WARN_MS && now >= quietUntil && (allowed || shownAt)) { // wait to start the 10 s until it can be seen
     if (!shownAt) shownAt = now;
     if (now - shownAt < SHOW_MS) next = "warn";
   }
