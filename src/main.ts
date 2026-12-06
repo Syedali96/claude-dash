@@ -9,7 +9,7 @@ import {
   waitForEvenAppBridge,
 } from "@evenrealities/even_hub_sdk";
 import { ApiError, api, apiStream } from "./api";
-import { ASK, alertFrame, alertPages, askPages, type Batteries, LISTEN_SECONDS, listenLines, listenPages, type AgendaEvent, CARDS, type EmailAlert, type Markets, type DashState, fmtSet, footer, header, type InboxData, inboxPages, readerPages, reminderPages, restFor, sessionSets, summaryPages, TODAY_PAGES, storyLines, visibleCards, type WhoopToday } from "./cards";
+import { ASK, alertFrame, alertPages, askPages, type Batteries, type AgendaEvent, CARDS, type EmailAlert, type Markets, type DashState, fmtSet, footer, header, type InboxData, inboxPages, readerPages, reminderPages, restFor, sessionSets, summaryPages, TODAY_PAGES, storyLines, visibleCards, type WhoopToday } from "./cards";
 import { drawBlank, drawFrame, type Frame, imagesOf, MENU, shapeChanged, tileText, updateRegion, updateTile } from "./layout";
 import type { CardId } from "./settings";
 import * as widgets from "./widgets";
@@ -19,7 +19,7 @@ import * as posture from "./posture";
 import { type LoggedSet, loadGym, loadSettings, loadSnapshot, saveGym, saveSettings, saveSnapshot } from "./settings";
 
 // ltap / ldouble: a tap or double tap on the LEFT arm of the glasses (opens Ask Claude).
-type Gesture = "next" | "prev" | "tap" | "double" | "long" | "ltap" | "ldouble";
+type Gesture = "next" | "prev" | "tap" | "double" | "long" | "ltap" | "ldouble" | "rdouble";
 
 let bridge: EvenAppBridge | null = null;
 let current = 0;
@@ -45,7 +45,7 @@ const st: DashState = {
   saved: {},
   askOpen: false,
   ask: { phase: "ready", followUp: false, question: "", lines: [], page: 0, history: [], error: null },
-  listen: { phase: "off", topic: "", lines: [], page: 0, error: null },
+  coach: { phase: "off", screen: null, pinned: false, notice: null, error: null },
   gym: {
     sets: await loadGym(null), recording: false, busy: false, message: null, restEndsAt: null, restLabel: "", notice: null,
     recovery: null, sessionStart: 0, summary: null, lastLogged: null, restTotal: 0,
@@ -89,9 +89,9 @@ function cardFrame(): Frame {
   if (st.askOpen && !st.alertView) {
     return { ...header(st, current, battery), body: ASK.body(st), ...footer(st, current), cat: false };
   }
-  // Listening: a still mic in the middle, nothing else but the hint.
-  if (id === "listen" && st.listen.phase === "listening" && !st.alertView) {
-    return { title: " ", status: " ", body: CARDS.listen.body(st), dots: " ", hint: st.settings.showHints ? "tap  explain last 2 min" : " " };
+  // Coach, between key moments: a blank screen with just a small dot (the mic is on).
+  if (id === "listen" && st.coach.phase === "on" && !st.coach.screen && !st.alertView && !st.askOpen) {
+    return { title: " ", status: " ", body: CARDS.listen.body(st), dots: "●", hint: " " };
   }
   const alert = alertFrame(st);
   if (alert?.body) return { ...header(st, current, battery), body: alert.body, ...footer(st, current), cat: false }; // opened email
@@ -154,7 +154,7 @@ function catAllowed(): boolean {
   const card = cardId();
   if (st.askOpen || card === "listen" || card === "gym") return false;
   if (st.alertView || st.ask.streaming) return false;
-  return st.ask.phase !== "listening" && st.ask.phase !== "thinking" && st.listen.phase === "off" && !st.gym.recording;
+  return st.ask.phase !== "listening" && st.ask.phase !== "thinking" && !coachListening() && !st.gym.recording;
 }
 
 /** The cat appeared, changed or went away: redraw (on the blank screen too, if the display is off). */
@@ -349,7 +349,7 @@ async function pollAlerts() {
     if (!fresh.length) return;
     st.alerts = [...fresh, ...st.alerts].slice(0, 20);
     // While you're speaking to the glasses (Ask or Gym), just add to the badge.
-    const recording = st.gym.recording || st.ask.phase === "listening" || st.ask.phase === "thinking" || st.listen.phase !== "off";
+    const recording = st.gym.recording || st.ask.phase === "listening" || st.ask.phase === "thinking" || coachListening();
     if (recording) return render();
     // Otherwise show it now: wake the display if it's asleep, and cover the current card.
     if (!st.alertView) st.alertView = { list: [...fresh], index: 0, expanded: false, page: 0, closeAt: Date.now() + POPUP_MS };
@@ -476,7 +476,7 @@ async function stopRecording() {
   if (!st.gym.recording || !bridge) return;
   st.gym.recording = false;
   st.gym.busy = true;
-  await bridge.audioControl(false).catch(() => false);
+  await micOff();
   await render();
 
   const audio = new Uint8Array(pcm.reduce((n, c) => n + c.length, 0));
@@ -702,7 +702,7 @@ async function startAsk(followUp: boolean) {
 async function cancelAsk() {
   clearTimeout(askTimer);
   if (st.ask.phase !== "listening") return;
-  await bridge?.audioControl(false).catch(() => false);
+  await micOff();
   pcm = [];
   st.ask = { ...st.ask, phase: st.ask.lines.length ? "answer" : "ready" };
 }
@@ -719,7 +719,6 @@ async function askGesture(newChat: boolean) {
   if (!st.askOpen) {
     st.askOpen = true;
     st.alertView = null;
-    if (st.listen.phase !== "off") await stopListen(); // one mic at a time
     if (newChat) st.ask = { ...st.ask, lines: [], question: "", page: 0, history: [] };
     return startAsk(!newChat && a.history.length > 0);
   }
@@ -743,7 +742,7 @@ async function closeAsk() {
 async function stopAsk() {
   clearTimeout(askTimer);
   if (st.ask.phase !== "listening" || !bridge) return;
-  await bridge.audioControl(false).catch(() => false);
+  await micOff();
   const audio = new Uint8Array(pcm.reduce((n, c) => n + c.length, 0));
   let at = 0;
   for (const c of pcm) { audio.set(c, at); at += c.length; }
@@ -811,17 +810,25 @@ async function askStream(q: { audio?: Uint8Array; text?: string }) {
   await render();
 }
 
-// ---------- listen: transcribe as you talk, explain on tap ----------
+// ---------- coach: listen as you talk, coach at key moments ----------
 //
-// While it's on, speech (quiet stretches dropped) collects in `pending`. Every
-// 30 seconds that goes to Groq in the background and the text is kept for the
-// last 2 minutes. A tap only sends that text plus the few seconds not yet sent.
+// While it's on, speech (quiet stretches dropped) collects in `pending`. Every 10 seconds
+// that goes to Groq in the background; the text is kept for the whole conversation (for the
+// recap) and the last 2 minutes feed each screen. After each chunk, /api/coach/tick decides
+// whether it's a key moment and, if so, streams a new screen. Swiping to another card keeps
+// it listening; the recap is written when you stop (right arm 2x, or 3 min with no words).
 
 const BYTES_PER_SEC = 16_000 * 2; // 16 kHz, 16-bit, mono
-const CHUNK_MS = 10_000; // short chunks: less left to transcribe when you tap
+const CHUNK_MS = 10_000; // short chunks: a key moment shows up within ~10 s
 const QUIET_RMS = 150; // below this a mic chunk counts as silence (out of 32768)
 const HANGOVER_MS = 700; // keep this much after speech so words aren't clipped
 const MAX_PENDING = BYTES_PER_SEC * 60; // never hold more than a minute unsent
+const WINDOW_SECONDS = 120; // how far back each screen looks
+const FADE_MS = 45_000; // an unpinned screen goes back to the blank one after this
+const SILENT_STOP_MS = 3 * 60_000; // no words for this long: stop and write the recap
+const BRIEF_MAX_MS = 30_000;
+const SEARCH_EVERY_MS = 60_000; // at most one web search a minute
+const BUDGET_PER_HOUR = 2; // dollars; past this pace, no new screens (still listening for the recap)
 
 let pending: Uint8Array[] = [];
 let pendingBytes = 0;
@@ -831,9 +838,24 @@ let segments: { seq: number; end: number; text: string }[] = [];
 let seq = 0;
 const inflight = new Set<Promise<void>>();
 let chunkTimer: ReturnType<typeof setInterval> | undefined;
-let listenAsk = 0; // ignores an answer that arrives after you went back or stopped
-let listenAbort: AbortController | null = null;
-let session = 0; // a chunk that comes back after you stopped (or restarted) is dropped
+let session = 0; // a reply that comes back after you stopped (or restarted) is dropped
+let coachContext = ""; // from your brief and the calendar event
+let startedAt = 0;
+let lastWordsAt = 0;
+let spent = 0; // dollars this session
+let lastSearchAt = 0;
+let ticking = false;
+let tickAbort: AbortController | null = null;
+let briefPcm: Uint8Array[] = [];
+let briefTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** The mic is on for the coach (listening, or recording the brief). */
+const coachListening = () => st.coach.phase === "on" || st.coach.phase === "brief" || st.coach.phase === "briefing";
+
+/** Turn the mic off, unless the coach still needs it. */
+async function micOff() {
+  if (!coachListening()) await bridge?.audioControl(false).catch(() => false);
+}
 
 function rms(chunk: Uint8Array): number {
   const v = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
@@ -867,145 +889,286 @@ function takePending(): Uint8Array {
   return audio;
 }
 
+const ordered = () => [...segments].sort((a, b) => a.seq - b.seq);
+
 /** The text of the last 2 minutes, oldest first. */
-function transcript(): string {
-  const cutoff = Date.now() - LISTEN_SECONDS * 1000;
-  segments = segments.filter((x) => x.end >= cutoff);
-  return segments.sort((a, b) => a.seq - b.seq).map((x) => x.text).filter(Boolean).join(" ");
+function recentText(): string {
+  const cutoff = Date.now() - WINDOW_SECONDS * 1000;
+  return ordered().filter((x) => x.end >= cutoff).map((x) => x.text).filter(Boolean).join(" ");
 }
 
-/** Every 30 s: send the speech collected so far to Groq in the background. */
-function sendChunk() {
+/** The whole conversation so far, for the recap. */
+const allText = () => ordered().map((x) => x.text).filter(Boolean).join(" ");
+
+/** Every 10 s: send the speech collected so far to Groq, then check for a key moment. */
+function sendChunk(): Promise<void> | undefined {
   if (pendingBytes < BYTES_PER_SEC) return; // under a second of speech: wait for more
   const audio = takePending();
   const mine = ++seq;
-  const prev = encodeURIComponent(transcript().slice(-200));
+  const prev = encodeURIComponent(recentText().slice(-200));
   const mySession = session;
-  const p = api<{ text: string }>(st.settings, `/api/listen/transcribe?prev=${prev}`, {
+  const p = api<{ text: string }>(st.settings, `/api/coach/transcribe?prev=${prev}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: audio,
   })
-    .then((r) => { if (mySession === session) segments.push({ seq: mine, end: Date.now(), text: r.text }); })
+    .then((r) => {
+      if (mySession !== session) return;
+      segments.push({ seq: mine, end: Date.now(), text: r.text });
+      if (r.text.split(/\s+/).filter(Boolean).length >= 3) {
+        lastWordsAt = Date.now();
+        if (cardId() === "listen" && st.coach.phase === "on" && !st.coach.pinned && !st.askOpen) coachTick(r.text);
+      }
+    })
     .catch(() => {
-      // Put it back so the next chunk (or a tap) carries it, unless you stopped meanwhile.
+      // Put it back so the next chunk carries it, unless you stopped meanwhile.
       if (mySession !== session) return;
       pending.unshift(audio); pendingBytes += audio.length;
     })
     .finally(() => inflight.delete(p));
   inflight.add(p);
+  return p;
 }
 
-function resetListen() {
+function resetCoach() {
   session++;
   clearInterval(chunkTimer);
+  clearTimeout(briefTimer);
+  tickAbort?.abort();
   pending = []; pendingBytes = 0; lastQuiet = null; lastVoice = 0;
-  segments = []; seq = 0;
-  inflight.clear();
+  segments = []; seq = 0; inflight.clear();
+  coachContext = ""; spent = 0; lastSearchAt = 0; ticking = false; briefPcm = [];
 }
 
-async function startListen() {
-  if (!bridge) {
-    st.listen = { ...st.listen, phase: "error", error: "Listening works on the glasses." };
-    return render();
-  }
-  resetListen();
-  const ok = await bridge.audioControl(true, AudioInputSource.Glasses).catch(() => false);
-  if (!ok) {
-    st.listen = { ...st.listen, phase: "error", error: "Mic didn't start." };
-    return render();
-  }
-  st.listen = { phase: "listening", topic: "", lines: [], page: 0, error: null };
-  chunkTimer = setInterval(sendChunk, CHUNK_MS);
-  await render();
-}
-
-/** Mic off and everything (audio and text) thrown away. */
-async function stopListen() {
-  if (st.listen.phase === "off") return;
-  listenAsk++;
-  listenAbort?.abort();
-  resetListen();
-  st.listen = { phase: "off", topic: "", lines: [], page: 0, error: null };
-  await bridge?.audioControl(false).catch(() => false);
-}
-
-/** Back to just the dots (the mic never stopped). */
-function backToDots() {
-  listenAsk++;
-  listenAbort?.abort();
-  st.listen = { phase: "listening", topic: "", lines: [], page: 0, error: null };
-  return render();
-}
-
-/** "TOPIC: X\n- a\n- b" so far → topic and finished points (the last line may still be arriving). */
-function parseStream(text: string, done: boolean): { topic: string; points: string[]; error: string | null; heard: string; checking: boolean; latest: string } {
-  const lines = text.split("\n");
-  if (!done) lines.pop(); // incomplete
-  let topic = "";
-  let points: string[] = [];
-  let error: string | null = null;
-  let heard = "";
-  let search = "";
-  let latest = "";
-  let latestDone = false;
-  for (const raw of lines.map((l) => l.trim())) {
-    if (/^topic:/i.test(raw)) { topic = raw.replace(/^topic:\s*/i, ""); points = []; } // a new TOPIC replaces an earlier one
-    else if (/^[-•*◆]\s*/.test(raw) && topic) points.push(raw.replace(/^[-•*◆]\s*/, ""));
-    else if (/^error:/i.test(raw)) error = raw.replace(/^error:\s*/i, "");
-    else if (/^heard:/i.test(raw)) heard = raw.replace(/^heard:\s*/i, "");
-    else if (/^search:/i.test(raw)) search = raw.replace(/^search:\s*/i, "");
-    else if (/^latest:/i.test(raw)) { latest = raw.replace(/^latest:\s*/i, ""); latestDone = true; }
-  }
-  if (/^none$/i.test(topic)) topic = "";
-  if (/^none$/i.test(latest)) latest = "";
-  const checking = !done && !!search && !/^none$/i.test(search) && !latestDone;
-  return { topic, points, error, heard, checking, latest };
-}
-
-async function explain(typed?: string) {
-  const id = ++listenAsk;
-  listenAbort = new AbortController();
-  st.listen = { ...st.listen, phase: "thinking", error: null };
-  await render();
-  // Wait for chunks already on their way to Groq, then add the few seconds not sent yet.
-  if (inflight.size) await Promise.race([Promise.allSettled([...inflight]), new Promise((r) => setTimeout(r, 2000))]);
-  if (id !== listenAsk) return;
-  const form = new FormData();
-  form.set("transcript", typed ?? transcript());
-  const tail = typed ? null : takePending();
-  if (tail?.length) form.set("audio", new Blob([tail], { type: "application/octet-stream" }), "tail.pcm");
+const nowFields = (form: FormData) => {
   form.set("now", new Date().toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
   form.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone);
+  return form;
+};
 
-  let shown = "";
+async function startCoach(): Promise<boolean> {
+  if (!bridge && !import.meta.env.DEV) {
+    st.coach = { ...st.coach, phase: "error", error: "The coach works on the glasses." };
+    await render();
+    return false;
+  }
+  resetCoach();
+  if (bridge) {
+    const ok = await bridge.audioControl(true, AudioInputSource.Glasses).catch(() => false);
+    if (!ok) {
+      st.coach = { ...st.coach, phase: "error", error: "Mic didn't start." };
+      await render();
+      return false;
+    }
+  }
+  st.coach = { phase: "on", screen: null, pinned: false, notice: null, error: null };
+  startedAt = lastWordsAt = Date.now();
+  chunkTimer = setInterval(sendChunk, CHUNK_MS);
+  await render(true);
+  // Starting in person: pick up the meeting happening now from the calendar (no Claude call).
+  const mySession = session;
+  api<{ context?: string }>(st.settings, "/api/coach/brief", { method: "POST", body: nowFields(new FormData()) })
+    .then((r) => { if (mySession === session && r.context && !coachContext) coachContext = r.context; })
+    .catch(() => {});
+  return true;
+}
+
+/** Ring 2x: record a spoken brief (who, their company, your goal) for up to 30 s. */
+async function startBrief() {
+  if (st.coach.phase !== "on" && !(await startCoach())) return;
+  briefPcm = [];
+  st.coach = { ...st.coach, phase: "brief", pinned: false };
+  briefTimer = setTimeout(finishBrief, BRIEF_MAX_MS);
+  await render(true);
+}
+
+async function finishBrief(typed?: string) {
+  clearTimeout(briefTimer);
+  if (st.coach.phase !== "brief" && !typed) return;
+  const audio = concat(briefPcm);
+  briefPcm = [];
+  st.coach = { ...st.coach, phase: "briefing" };
+  await render(true);
+  const mySession = session;
+  const form = nowFields(new FormData());
+  if (typed) form.set("text", typed);
+  else form.set("audio", new Blob([audio], { type: "application/octet-stream" }), "brief.pcm");
+  try {
+    const r = await api<{ title?: string; rows?: [string, string][]; context?: string; cost?: number }>(st.settings, "/api/coach/brief", { method: "POST", body: form });
+    if (mySession !== session) return;
+    spent += r.cost ?? 0;
+    if (r.context) coachContext = r.context;
+    const screen = r.rows?.length ? { title: r.title ?? "BRIEFED", rows: r.rows, at: Date.now() } : null;
+    st.coach = { ...st.coach, phase: "on", screen, notice: screen ? null : "Didn't catch a brief. Still listening." };
+  } catch (e) {
+    if (mySession !== session) return;
+    st.coach = { ...st.coach, phase: "on", notice: `Brief failed: ${e instanceof Error ? e.message : "server error"}` };
+  }
+  await render(true);
+}
+
+function concat(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of parts) { out.set(c, at); at += c.length; }
+  return out;
+}
+
+/** Over the $2/hour pace (with a little room at the start): no new screens. */
+function overBudget(): boolean {
+  const hours = (Date.now() - startedAt) / 3_600_000;
+  return spent > BUDGET_PER_HOUR * hours + 0.5;
+}
+
+/** What the tick stream says so far. The last line may still be arriving. */
+function parseTick(text: string, done: boolean) {
+  const lines = text.split("\n");
+  if (!done) lines.pop();
+  const r = { kind: "", topic: "", rows: new Map<string, string>(), search: "", cost: 0, error: "" };
+  for (const raw of lines.map((l) => l.trim())) {
+    const m = /^([A-Z]+):\s*(.*)$/.exec(raw);
+    if (!m) continue;
+    const [, k, v] = m;
+    if (k === "KIND") r.kind = v;
+    else if (k === "TOPIC") { r.topic = v; r.rows = new Map(); } // a new TOPIC (Opus after Haiku's draft) replaces the screen
+    else if (k === "SEARCH") r.search = v;
+    else if (k === "COST") r.cost += Number(v) || 0;
+    else if (k === "ERROR") r.error = v;
+    else if (["LEARN", "READ", "ASK", "SAY"].includes(k) && r.topic) {
+      if (/^none$/i.test(v)) r.rows.delete(k);
+      else r.rows.set(k, v);
+    }
+  }
+  return r;
+}
+
+const ROW_ORDER = ["LEARN", "READ", "ASK", "SAY"];
+
+/** Ask the server whether this is a key moment; if so, show the screen as it streams in. */
+async function coachTick(latest: string, force = false) {
+  if (ticking || st.coach.phase !== "on") return;
+  if (overBudget()) {
+    if (!st.coach.notice) { st.coach = { ...st.coach, notice: `Paused new screens: over $${BUDGET_PER_HOUR}/hour. Still listening.` }; render(); }
+    return;
+  }
+  ticking = true;
+  tickAbort = new AbortController();
+  const mySession = session;
+  const c = st.coach;
+  const form = nowFields(new FormData());
+  form.set("recent", recentText());
+  form.set("latest", latest);
+  form.set("session", coachContext);
+  form.set("topic", c.screen?.title ?? "");
+  form.set("shownFor", String(c.screen ? Math.round((Date.now() - c.screen.at) / 1000) : -1));
+  if (force) form.set("force", "1");
+  const searchOk = Date.now() - lastSearchAt > SEARCH_EVERY_MS;
+  if (searchOk) form.set("search", "1");
+  let shownKey = "";
   const show = async (text: string, done: boolean) => {
-    if (id !== listenAsk) return;
-    const r = parseStream(text, done);
+    if (mySession !== session || st.coach.phase !== "on" || st.coach.pinned) return;
+    const r = parseTick(text, done);
     if (!r.topic) return;
-    const key = `${r.topic}|${r.points.length}|${r.checking}|${r.latest}`;
-    if (key === shown) return;
-    const first = !shown;
-    shown = key;
-    // A fresh fact from the search goes on top, where it's seen without scrolling.
-    const lines = [...(r.latest ? listenLines([r.latest], "> LATEST: ") : []), ...listenLines(r.points)];
-    st.listen = { ...st.listen, phase: "answer", topic: r.topic, lines, checking: r.checking, page: st.listen.phase === "answer" ? st.listen.page : 0 };
-    await render(first); // full redraw once for the topic tile, then just new points
+    const rows = ROW_ORDER.filter((k) => r.rows.has(k)).map((k) => [k, r.rows.get(k)!] as [string, string]);
+    const key = `${r.topic}|${JSON.stringify(rows)}`;
+    if (key === shownKey) return;
+    const first = !shownKey;
+    shownKey = key;
+    const at = first ? Date.now() : st.coach.screen?.at ?? Date.now();
+    st.coach = { ...st.coach, screen: { title: r.topic.toUpperCase(), rows, at }, notice: null };
+    await render(first);
   };
   try {
-    const text = await apiStream(st.settings, "/api/listen", { method: "POST", body: form, signal: listenAbort.signal }, (t) => { show(t, false); });
-    if (id !== listenAsk) return;
-    const r = parseStream(text, true);
-    // The server transcribed the unsent seconds: keep them for the next tap.
-    if (r.heard) segments.push({ seq: ++seq, end: Date.now(), text: r.heard });
-    if (r.error && !r.topic) st.listen = { ...st.listen, phase: "error", error: r.error };
-    else if (!r.topic) st.listen = { ...st.listen, phase: "error", error: "Didn't hear enough to explain yet." };
-    else { await show(text, true); return; }
+    const text = await apiStream(st.settings, "/api/coach/tick", { method: "POST", body: form, signal: tickAbort.signal }, (t) => { show(t, false); });
+    if (mySession !== session) return;
+    const r = parseTick(text, true);
+    spent += r.cost;
+    if (searchOk && r.search && !/^none$/i.test(r.search)) lastSearchAt = Date.now();
+    if (r.error) console.log("[coach] tick error", r.error);
+    await show(text, true);
   } catch (e) {
-    if (id !== listenAsk) return;
-    st.listen = { ...st.listen, phase: "error", error: e instanceof Error ? e.message : "Couldn't reach Claude." };
+    if (!(e instanceof DOMException && e.name === "AbortError")) console.log("[coach] tick failed", e);
+  } finally {
+    if (mySession === session) ticking = false;
   }
-  await render();
+}
+
+/** Mic off, then the recap (shown here, saved to Drive). The audio and transcript are dropped. */
+async function stopCoach() {
+  if (st.coach.phase === "off" || st.coach.phase === "recap" || st.coach.phase === "recapping") return;
+  clearInterval(chunkTimer);
+  clearTimeout(briefTimer);
+  tickAbort?.abort();
+  st.coach = { ...st.coach, phase: "recapping", screen: null, pinned: false };
+  await micOff();
+  await render(true);
+  // The last few seconds, then wait (briefly) for chunks already on their way.
+  sendChunk();
+  if (inflight.size) await Promise.race([Promise.allSettled([...inflight]), new Promise((r) => setTimeout(r, 4000))]);
+  const mySession = session;
+  const minutes = Math.max(1, Math.round((Date.now() - startedAt) / 60_000));
+  const form = nowFields(new FormData());
+  form.set("transcript", allText());
+  form.set("session", coachContext);
+  form.set("minutes", String(minutes));
+  let screen: { title: string; rows: [string, string][]; at: number };
+  try {
+    const r = await api<{ title: string; rows: [string, string][]; saved: string }>(st.settings, "/api/coach/recap", { method: "POST", body: form });
+    if (mySession !== session) return;
+    if (!r.rows?.length) screen = { title: "STOPPED", rows: [["", "Too short to recap. Nothing saved."]], at: Date.now() };
+    else screen = {
+      title: `SAVED · ${r.title.toUpperCase()} · ${minutes} MIN`,
+      rows: [...r.rows, ["", r.saved === "drive" ? "Full recap in Drive › Claude Dash recaps" : "Saved on the server. Reconnect Google on /setup for Drive."]],
+      at: Date.now(),
+    };
+  } catch (e) {
+    if (mySession !== session) return;
+    screen = { title: "STOPPED", rows: [["", `Recap failed: ${e instanceof Error ? e.message : "server error"}`]], at: Date.now() };
+  }
+  resetCoach();
+  st.coach = { phase: "recap", screen, pinned: false, notice: null, error: null };
+  await render(true);
+}
+
+/** Close the recap (or an error) and go back to the start screen. */
+async function closeCoach() {
+  resetCoach();
+  st.coach = { phase: "off", screen: null, pinned: false, notice: null, error: null };
+  await micOff();
+  await render(true);
+}
+
+/** Once a second: fade an old screen to blank, and stop after 3 minutes with no words. */
+function coachSecond() {
+  const c = st.coach;
+  if (c.phase !== "on") return;
+  if (Date.now() - lastWordsAt > SILENT_STOP_MS) { stopCoach(); return; }
+  if (c.screen && !c.pinned && Date.now() - c.screen.at > FADE_MS) {
+    st.coach = { ...c, screen: null };
+    if (cardId() === "listen") render(true);
+  }
+}
+
+/** Ring tap on the Coach card. */
+async function coachTap() {
+  const c = st.coach;
+  if (c.phase === "off") { await startCoach(); return; }
+  if (c.phase === "brief") return finishBrief();
+  if (c.phase === "recap" || c.phase === "error") return closeCoach();
+  if (c.phase !== "on") return; // waiting on Claude
+  if (c.screen) {
+    // Pin or unpin. Unpinning restarts the clock, so it doesn't vanish right away.
+    st.coach = { ...c, pinned: !c.pinned, screen: { ...c.screen, at: Date.now() } };
+    return render(true);
+  }
+  coachTick(recentText().slice(-400), true); // blank screen: make one now
+}
+
+/** Ring 2x on the Coach card: brief it before a meeting. */
+async function coachDouble() {
+  const c = st.coach;
+  if (c.phase === "off" || c.phase === "on") return startBrief();
+  if (c.phase === "recap" || c.phase === "error") return closeCoach();
 }
 
 /** Testing only (npm run dev): ?savedtest pretends the cards are showing 40-minute-old saved data. */
@@ -1015,14 +1178,35 @@ function savedDevTest() {
   st.saved = { agenda: at, news: at, inbox: at };
 }
 
-/** Testing only (npm run dev): ?listentest=<transcript> shows the answer; ?listentest=dots shows the listening screen. */
-async function listenDevTest() {
+/**
+ * Testing only (npm run dev): ?coachtest=<transcript> asks the server for a screen from a typed
+ * transcript; ?coachtest=demo shows a sample screen; ?coachbrief=<text> runs a typed brief;
+ * ?coachrecap=<transcript> writes a recap.
+ */
+async function coachDevTest() {
   if (!import.meta.env.DEV) return;
-  const text = new URLSearchParams(location.search).get("listentest");
-  if (!text) return;
+  const q = new URLSearchParams(location.search);
+  const text = q.get("coachtest") ?? q.get("coachrecap");
+  const brief = q.get("coachbrief");
+  if (!text && !brief) return;
   current = Math.max(0, visibleCards(st).indexOf("listen"));
-  st.listen = { phase: "listening", topic: "", lines: [], page: 0, error: null };
-  if (text !== "dots") await explain(text);
+  if (text === "demo") {
+    startedAt = Date.now();
+    lastWordsAt = Date.now() + 3_600_000; // no silent stop while you look at it
+    st.coach = { phase: "on", pinned: false, notice: null, error: null, screen: { title: "SERIES A · CAC PAYBACK", at: Date.now() + 3_600_000, rows: [
+      ["LEARN", "Series A investors want payback under ~12 mo; at 14, each customer takes over a year to earn back"],
+      ["READ", "Proud of growth, guarded on unit costs"],
+      ["ASK", "Is the 14 months sales cycle or pricing?"],
+      ["SAY", "\"So the round buys down CAC, not just growth?\""],
+    ] } };
+    return;
+  }
+  await startCoach();
+  if (brief) { st.coach = { ...st.coach, phase: "brief" }; await finishBrief(brief); }
+  if (!text) return;
+  segments.push({ seq: ++seq, end: Date.now(), text });
+  if (q.has("coachrecap")) { startedAt -= 20 * 60_000; await stopCoach(); }
+  else await coachTick(text.slice(-400), true);
 }
 
 // ---------- touch test (dev only): ?touchtest shows which surface sent each event ----------
@@ -1080,6 +1264,7 @@ async function onTouchTestEvent(ev: EvenHubEvent) {
 // ---------- input ----------
 
 const simLeftTap = import.meta.env.DEV && new URLSearchParams(location.search).has("lefttap");
+const simRightArm = import.meta.env.DEV && new URLSearchParams(location.search).has("rightarm");
 
 function toGesture(ev: EvenHubEvent): Gesture | null {
   const src = ev.textEvent ?? ev.listEvent ?? ev.sysEvent;
@@ -1093,6 +1278,8 @@ function toGesture(ev: EvenHubEvent): Gesture | null {
     if (t === OsEventTypeList.CLICK_EVENT) return "ltap";
     if (t === OsEventTypeList.DOUBLE_CLICK_EVENT) return "ldouble";
   }
+  // The right arm's double tap stops the coach (the ring's briefs it). ?rightarm: the simulator's.
+  if ((ev.sysEvent?.eventSource === EventSourceType.TOUCH_EVENT_FROM_GLASSES_R || simRightArm) && t === OsEventTypeList.DOUBLE_CLICK_EVENT) return "rdouble";
   switch (t) {
     case OsEventTypeList.SCROLL_BOTTOM_EVENT: return "next";
     case OsEventTypeList.SCROLL_TOP_EVENT: return "prev";
@@ -1130,14 +1317,7 @@ async function onTap() {
     if (st.newsCursor === 0) refreshMarkets();
     return render();
   }
-  if (id === "listen") {
-    const l = st.listen;
-    if (l.phase === "off") return startListen();
-    if (l.phase === "listening") return explain();
-    if (l.phase === "answer" && l.page + 1 < listenPages(st)) { l.page++; return render(); }
-    if (l.phase === "answer" || l.phase === "error") return bridge ? backToDots() : stopListen().then(() => render());
-    return; // thinking
-  }
+  if (id === "listen") return coachTap();
   if (id === "gym") {
     const sum = st.gym.summary;
     if (sum) {
@@ -1164,7 +1344,7 @@ let asleep = false;
 let lastInput = Date.now();
 
 function busy(): boolean {
-  return st.gym.recording || st.gym.busy || (st.gym.restEndsAt ?? 0) > Date.now() || st.ask.phase === "listening" || st.ask.phase === "thinking" || st.listen.phase !== "off";
+  return st.gym.recording || st.gym.busy || (st.gym.restEndsAt ?? 0) > Date.now() || st.ask.phase === "listening" || st.ask.phase === "thinking" || coachListening();
 }
 
 async function goToSleep() {
@@ -1186,6 +1366,11 @@ function sleepTick() {
 
 async function handle(g: Gesture) {
   lastInput = Date.now();
+  // The right arm's double tap stops the coach (on its card) and writes the recap; anywhere else it's a plain double tap.
+  if (g === "rdouble") {
+    if (!asleep && !st.askOpen && cardId() === "listen" && coachListening()) return stopCoach();
+    g = "double";
+  }
   if (asleep) {
     asleep = false; // a touch only wakes the display
     return render(true);
@@ -1202,13 +1387,8 @@ async function handle(g: Gesture) {
   if (await alertGesture(g)) return;
   const n = visibleCards(st).length;
   const card = cardId();
-  // Leaving the Listen card turns the mic off and forgets the audio.
-  if ((g === "next" || g === "prev") && card === "listen") await stopListen();
-  // Listen: double tap goes back to the dots, or stops listening from the dots.
-  if (g === "double" && card === "listen" && st.listen.phase !== "off") {
-    if (st.listen.phase === "listening" || st.listen.phase === "error") { await stopListen(); return render(); }
-    return backToDots();
-  }
+  // Coach: the ring's double tap briefs it (swiping away keeps it listening).
+  if (g === "double" && card === "listen") return coachDouble();
   // News: double tap opens the highlighted story (or closes it).
   if (g === "double" && card === "news") {
     if (st.reader) { st.reader = null; return render(); }
@@ -1266,8 +1446,11 @@ async function boot() {
     phone.showGym(st.gym.sets);
     bridge.onEvenHubEvent(async (ev) => {
       if (ev.audioEvent) {
-        if (st.listen.phase !== "off") keepAudio(toBytes(ev.audioEvent.audioPcm));
-        else if (st.gym.recording || st.ask.phase === "listening") pcm.push(toBytes(ev.audioEvent.audioPcm));
+        const chunk = toBytes(ev.audioEvent.audioPcm);
+        // Ask and the gym borrow the mic for a moment; the coach keeps it the rest of the time.
+        if (st.gym.recording || st.ask.phase === "listening") pcm.push(chunk);
+        else if (st.coach.phase === "brief") briefPcm.push(chunk);
+        else if (st.coach.phase === "on") keepAudio(chunk);
         return;
       }
       if (ev.menuItemClickEvent) {
@@ -1309,7 +1492,7 @@ async function boot() {
   if (!bridge) restore(await loadSnapshot<Snapshot>(null));
   phone.showGym(st.gym.sets);
   await gymDevTest();
-  await listenDevTest();
+  await coachDevTest();
   savedDevTest();
   batteryDevTest();
   if (import.meta.env.DEV) posture.devTest(new URLSearchParams(location.search).get("posturetest"));
@@ -1344,6 +1527,7 @@ async function boot() {
     st.now = new Date();
     sleepTick();
     if (posture.tick(bridge, st.settings.postureCat, catAllowed())) catChanged();
+    coachSecond();
     if (st.alertView?.closeAt && Date.now() > st.alertView.closeAt) closeAlerts();
     const minute = st.now.getMinutes();
     const card = cardId();

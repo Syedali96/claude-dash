@@ -7,7 +7,7 @@ export type CardId = "agenda" | "news" | "inbox" | "gym" | "reminders" | "listen
 export const CARD_LABELS: Record<CardId, string> = {
   agenda: "Today (schedule, WHOOP + inbox, email alerts)",
   news: "News (markets + top stories)",
-  listen: "Listen (tap to learn about your conversation)",
+  listen: "Coach (live tips during a conversation)",
   inbox: "Inbox (reply + follow up)",
   gym: "Gym log (voice)",
   reminders: "Reminders (today's iPhone reminders; hidden when none)",

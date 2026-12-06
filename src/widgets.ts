@@ -9,7 +9,7 @@
 // picture is sent at a time; if a newer one is wanted meanwhile, the in-between ones are
 // skipped and only the latest is sent.
 import { type EvenAppBridge, ImageContainerProperty, ImageRawDataUpdate, ImageRawDataUpdateResult } from "@evenrealities/even_hub_sdk";
-import { countdownRing, GlyphRaster, gray as G, icon, listeningIndicator, panel, ringChart, sparkline, type TextStyle, wrapClamped } from "@gabrielevierti/glyph";
+import { countdownRing, GlyphRaster, gray as G, icon, panel, ringChart, sparkline, type TextStyle, wrapClamped } from "@gabrielevierti/glyph";
 
 /** One drawn picture on the screen. x/y are screen coordinates (576 x 288). */
 export interface Img {
@@ -109,14 +109,6 @@ export function restWidget(x: number, y: number, remainingSec: number, totalSec:
       countdownRing(g, 72, 66, 60, remainingSec, totalSec, { width: 6 });
       g.text("REST", 72, 94, st(13, 700), G.secondary, "center", "middle");
     },
-  };
-}
-
-/** Listen: a still mic with rings (no animation, to save battery). */
-export function micWidget(x: number, y: number): Img {
-  return {
-    x, y, w: 144, h: 144, key: "mic",
-    draw: (g) => listeningIndicator(g, 72, 72, 66, 0.8, 0, { state: "listening" }),
   };
 }
 

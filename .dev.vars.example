@@ -30,3 +30,6 @@ KV_NAMESPACE_ID=
 SERVER_URL=
 # Your app's id on Even Hub, e.g. com.yourname.claudedash
 PACKAGE_ID=
+
+# Optional: a few lines about your work, so the Coach card can use them (pricing, what you are raising, your edge)
+COACH_CONTEXT=

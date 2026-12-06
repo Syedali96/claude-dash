@@ -3,7 +3,7 @@
 import { ask } from "./ask";
 import { alerts, inbox } from "./gmail";
 import { gymCommand, parseSet } from "./gym";
-import { listen, listenTranscribe } from "./listen";
+import { coachBrief, coachRecap, coachTick, coachTranscribe, recapList } from "./coach";
 import { article, markets, news } from "./news";
 import { bedtime, finishWhoop, startWhoop, whoopConnected, whoopTip, whoopToday } from "./whoop";
 import { type AccountKey, accounts, agenda, finishAuth, isConnected, startAuth } from "./google";
@@ -19,6 +19,7 @@ export interface Env {
   OWNER_NAME?: string; // your first name, so Claude knows who "I" is
   ABOUT_ME?: string; // one line about you
   NEWS_INTERESTS?: string; // what the News card should favor
+  COACH_CONTEXT?: string; // a few lines about your work, for the Coach card
   GROQ_API_KEY: string;
   WHOOP_CLIENT_ID: string;
   WHOOP_CLIENT_SECRET: string;
@@ -105,14 +106,22 @@ export default {
             for (const [k, v] of Object.entries(CORS)) headers.set(k, v);
             return new Response(r.body, { status: r.status, headers });
           });
-        case "/api/listen":
+        case "/api/listen/transcribe": // the Coach card (the path is from when it was called Listen)
+        case "/api/coach/transcribe":
           if (req.method !== "POST") return json({ error: "POST only" }, 405);
           if (!env.GROQ_API_KEY) return json({ error: "Groq key missing on the server." }, 500);
-          return listen(req, env);
-        case "/api/listen/transcribe":
+          return json(await coachTranscribe(req, env, url));
+        case "/api/coach/tick":
           if (req.method !== "POST") return json({ error: "POST only" }, 405);
-          if (!env.GROQ_API_KEY) return json({ error: "Groq key missing on the server." }, 500);
-          return json(await listenTranscribe(req, env, url));
+          return coachTick(req, env);
+        case "/api/coach/brief":
+          if (req.method !== "POST") return json({ error: "POST only" }, 405);
+          return json(await coachBrief(req, env));
+        case "/api/coach/recap":
+          if (req.method !== "POST") return json({ error: "POST only" }, 405);
+          return json(await coachRecap(req, env));
+        case "/recaps":
+          return recapsPage(env);
         case "/api/markets":
           return json(await markets(env, ctx));
         case "/api/alerts": {
@@ -200,9 +209,11 @@ li{display:flex;justify-content:space-between;align-items:center;padding:12px 0;
 ul{list-style:none;padding:0}a{color:#d97757}.btn{background:#d97757;color:#111;padding:8px 14px;border-radius:8px;text-decoration:none;font-weight:600}
 .ok{color:#5dff8a}small{color:#9a9d9b}</style>
 <h1>Claude Dash setup</h1>
-<p>Connect each Google account once. Access is read-only: the dashboard can't send, delete or change anything.</p>
+<p>Connect each Google account once. Mail and calendar are read-only: the dashboard can't send, delete or change anything.
+Drive is limited to files the dashboard creates itself (the Coach recaps, in a "Claude Dash recaps" folder).</p>
 <ul>${rows.join("")}${await whoopRow(env, token)}</ul>
-<small>${Object.values(list)[0] ?? "Your first account"} is used for your calendar. Every inbox listed is read for email triage. WHOOP feeds your recovery and gym rest timer.</small>${
+<p><a href="/recaps?token=${token}">Coach recaps saved here</a></p>
+<small>${Object.values(list)[0] ?? "Your first account"} is used for your calendar and the recap Docs. Every inbox listed is read for email triage. WHOOP feeds your recovery and gym rest timer.</small>${
   Object.keys(list).length ? "" : "<p>No accounts yet: set GOOGLE_ACCOUNTS (see README).</p>"}`,
     { headers: { "Content-Type": "text/html; charset=utf-8" } },
   );
@@ -212,6 +223,22 @@ async function whoopRow(env: Env, token: string): Promise<string> {
   const ok = await whoopConnected(env);
   const link = `/auth/whoop/start?token=${token}`;
   return `<li><span>WHOOP</span>${ok ? `<b class=ok>Connected</b> <a href="${link}">Reconnect</a>` : `<a class=btn href="${link}">Connect</a>`}</li>`;
+}
+
+/** Every Coach recap, newest first (a copy is kept here even when it also went to Drive). */
+async function recapsPage(env: Env): Promise<Response> {
+  const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const items = await recapList(env);
+  const body = items.length
+    ? items.map((r) => `<details><summary>${esc(r.name)}</summary><pre>${esc(r.md)}</pre></details>`).join("")
+    : "<p>No recaps yet.</p>";
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><meta name=viewport content="width=device-width,initial-scale=1"><title>Coach recaps</title>
+<style>body{font:16px system-ui;background:#0e0f0f;color:#e8e8e6;max-width:640px;margin:0 auto;padding:32px 16px}
+summary{padding:12px 0;border-bottom:1px solid #2a2d2e;cursor:pointer}pre{white-space:pre-wrap;font:15px/1.5 system-ui}</style>
+<h1>Coach recaps</h1>${body}`,
+    { headers: { "Content-Type": "text/html; charset=utf-8" } },
+  );
 }
 
 function publicPage(path: string): Response {

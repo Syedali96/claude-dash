@@ -1,5 +1,6 @@
 // Google sign-in (OAuth) for your Google accounts, plus Calendar reads.
-// Read-only scopes: the server can never send, delete or change anything.
+// Mail and Calendar are read-only: the server can never send, delete or change anything.
+// Drive uses drive.file, which only reaches files this app created (the Coach recaps).
 import type { Env } from "./index";
 
 /** Short id of an account: its tag from GOOGLE_ACCOUNTS (e.g. "wrk"). Also its key in storage. */
@@ -28,6 +29,7 @@ const SCOPES = [
   "email",
   "https://www.googleapis.com/auth/calendar.readonly",
   "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/drive.file",
 ].join(" ");
 
 const redirectUri = (origin: string) => `${origin}/auth/google/callback`;
@@ -134,7 +136,7 @@ interface GCalEvent {
   location?: string;
   hangoutLink?: string;
   conferenceData?: unknown;
-  attendees?: { self?: boolean; responseStatus?: string }[];
+  attendees?: { self?: boolean; responseStatus?: string; email?: string; displayName?: string }[];
   eventType?: string;
 }
 
@@ -166,6 +168,74 @@ export async function agenda(env: Env, timeMin: string, timeMax: string): Promis
       location: e.location,
       video: !!(e.hangoutLink || e.conferenceData),
     }));
+}
+
+/** The meeting happening now (or starting within 15 minutes), for the Coach card's context. */
+export async function eventNow(env: Env): Promise<{ title: string; when: string; attendees: string[]; description: string } | null> {
+  const cal = calendarAccount(env);
+  const token = cal ? await accessToken(env, cal) : null;
+  if (!token) return null;
+  const now = Date.now();
+  const url = new URL("https://www.googleapis.com/calendar/v3/calendars/primary/events");
+  url.search = new URLSearchParams({
+    timeMin: new Date(now - 60 * 60_000).toISOString(),
+    timeMax: new Date(now + 15 * 60_000).toISOString(),
+    singleEvents: "true",
+    orderBy: "startTime",
+    maxResults: "10",
+  }).toString();
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) return null;
+  const items = ((await res.json()) as { items?: (GCalEvent & { description?: string })[] }).items ?? [];
+  const e = items.find((x) => {
+    if (x.status === "cancelled" || !x.start?.dateTime || x.eventType === "workingLocation") return false;
+    const end = new Date(x.end?.dateTime ?? x.start.dateTime).getTime();
+    return end > now && new Date(x.start.dateTime).getTime() < now + 15 * 60_000;
+  });
+  if (!e) return null;
+  const t = (iso?: string) => (iso ? new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "");
+  return {
+    title: e.summary?.trim() || "(no title)",
+    when: `${t(e.start?.dateTime)} to ${t(e.end?.dateTime)}`,
+    attendees: (e.attendees ?? []).filter((a) => !a.self && a.responseStatus !== "declined").map((a) => a.displayName || a.email || "").filter(Boolean).slice(0, 6),
+    description: (e.description ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 500),
+  };
+}
+
+const DRIVE_FOLDER = "Claude Dash recaps";
+
+/**
+ * Save an HTML page as a Google Doc in the "Claude Dash recaps" folder of the calendar account's Drive.
+ * Returns the Doc's link, or null when that account hasn't allowed Drive yet (reconnect on /setup).
+ */
+export async function saveDoc(env: Env, name: string, html: string): Promise<string | null> {
+  const cal = calendarAccount(env);
+  const token = cal ? await accessToken(env, cal) : null;
+  if (!token) return null;
+  const auth = { Authorization: `Bearer ${token}` };
+  let folder = await env.TOKENS.get("drive:recaps-folder");
+  if (!folder) {
+    const res = await fetch("https://www.googleapis.com/drive/v3/files?fields=id", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: DRIVE_FOLDER, mimeType: "application/vnd.google-apps.folder" }),
+    });
+    if (!res.ok) return null; // 403: signed in before Drive was added
+    folder = ((await res.json()) as { id: string }).id;
+    await env.TOKENS.put("drive:recaps-folder", folder);
+  }
+  const boundary = `cd${crypto.randomUUID()}`;
+  const meta = { name, mimeType: "application/vnd.google-apps.document", parents: [folder] };
+  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
+    `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n<html><body>${html}</body></html>\r\n--${boundary}--`;
+  const res = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+  });
+  if (res.status === 404) await env.TOKENS.delete("drive:recaps-folder"); // the folder was deleted: make a new one next time
+  if (!res.ok) return null;
+  return ((await res.json()) as { webViewLink?: string }).webViewLink ?? null;
 }
 
 function page(message: string): Response {
