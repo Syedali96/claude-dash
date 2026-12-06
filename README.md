@@ -32,7 +32,7 @@ Cloudflare Worker that does the thinking.
 | **Inbox** | Emails waiting on your reply, and threads where you're waiting on someone, with how long | Tap: next page |
 | **Gym** | Voice gym log: say "bench, 185, 8 reps". Edit or undo by voice, ask "what was my last bench?", a rest timer tuned by lift type and WHOOP recovery, and a summary when you say "workout complete" | Tap: talk |
 | **Reminders** | Today's iPhone reminders (hidden when there are none) | Tap: next page |
-| **Coach** | Listens to a conversation and, at key moments (a question to you, pushback, jargon, a number, a new topic), shows one screen: something technical to LEARN, a READ on the other person, a question to ASK and a line to SAY. A quick draft shows in about 1 to 2 seconds, Claude Opus refines it, and a web search can sharpen it. Before a meeting you can brief it by voice. When you stop, a recap is saved to Google Drive. Transcripts are never stored | Ring tap: start, then pin. Ring 2x: brief. Right arm 2x: stop and recap |
+| **Coach** | Listens to a conversation and, at key moments (a question to you, pushback, jargon, a number, a new topic), shows one screen: something technical to LEARN, a READ on the other person, a question to ASK and a line to SAY. Claude Opus writes it in about 4 to 8 seconds, and a web search can sharpen it. Before a meeting you can brief it by voice. When you stop, a recap is saved to Google Drive. Transcripts are never stored | Ring tap: start, then pin. Ring 2x: brief. Right arm 2x: stop and recap |
 
 Also:
 - **Ask Claude** from anywhere: tap the left arm of the glasses and speak. Claude can look things up in your

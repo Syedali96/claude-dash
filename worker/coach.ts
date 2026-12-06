@@ -143,7 +143,8 @@ export async function coachTick(req: Request, env: Env): Promise<Response> {
   const screenModel = form.get("screenModel") === "haiku" ? GATE_MODEL : MODEL;
   // Search with Haiku: as good here, and ~$0.01 a search instead of ~$0.09 (search results are long).
   const enrichModel = form.get("enrichModel") === "opus" ? MODEL : GATE_MODEL;
-  const draft = form.get("draft") !== "0";
+  // Ali chose Opus only (Dec 6): the Haiku draft was faster but sometimes wrong for a few seconds.
+  const draft = form.get("draft") === "1";
   const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
@@ -174,8 +175,8 @@ export async function coachTick(req: Request, env: Env): Promise<Response> {
       const context = contextBlock(env, session);
       const system = [{ type: "text" as const, text: screenSystem(env) + (context ? `\n\n${context}` : ""), cache_control: { type: "ephemeral" as const } }];
       const messages = [{ role: "user" as const, content: `${nowLine(form)}\n${why}\n\nTranscript (last ~2 minutes):\n${recent.slice(-6000)}\n\nNewest words:\n${latest}` }];
-      // Two writers at once (measured Dec 6): Haiku's draft shows its first line ~0.5 s after the check;
-      // Opus's screen (more accurate, tighter) lands ~2-5 s later and replaces it with a new TOPIC line.
+      // Opus writes the screen (~4-8 s after the chunk). draft=1 adds a Haiku draft that shows ~1-2 s in and
+      // is then replaced (measured Dec 6; off by default because it was sometimes wrong for those seconds).
       const final = client.beta.messages.stream({
         model: screenModel,
         max_tokens: 2000,
