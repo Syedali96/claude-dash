@@ -16,8 +16,8 @@ Cloudflare Worker that does the thinking.
 | ![Recovery and inbox summary](docs/screenshots/today-2.png) | ![Inbox card](docs/screenshots/inbox.png) |
 | **Gym** | **Reminders** |
 | ![Gym card](docs/screenshots/gym.png) | ![Reminders card](docs/screenshots/reminders.png) |
-| **Listen** | **A news story** |
-| ![Listen card](docs/screenshots/listen.png) | ![News story summary](docs/screenshots/news-story.png) |
+| **Coach** | **A news story** |
+| ![Coach card](docs/screenshots/coach.png) | ![News story summary](docs/screenshots/news-story.png) |
 
 <img src="docs/screenshots/phone-settings.png" alt="Settings page on the phone, with a live preview of the glasses" width="360">
 
@@ -32,7 +32,7 @@ Cloudflare Worker that does the thinking.
 | **Inbox** | Emails waiting on your reply, and threads where you're waiting on someone, with how long | Tap: next page |
 | **Gym** | Voice gym log: say "bench, 185, 8 reps". Edit or undo by voice, ask "what was my last bench?", a rest timer tuned by lift type and WHOOP recovery, and a summary when you say "workout complete" | Tap: talk |
 | **Reminders** | Today's iPhone reminders (hidden when there are none) | Tap: next page |
-| **Listen** | Listens to a conversation; tap any time for a quick explainer of what's being discussed in the last 2 minutes. Nothing is saved | Tap: explain |
+| **Coach** | Listens to a conversation and, at key moments (a question to you, pushback, jargon, a number, a new topic), shows one screen: something technical to LEARN, a READ on the other person, a question to ASK and a line to SAY. Claude Opus writes it in about 4 to 8 seconds, and a web search can sharpen it. Before a meeting you can brief it by voice. When you stop, a recap is saved to Google Drive. Transcripts are never stored | Ring tap: start, then pin. Ring 2x: brief. Right arm 2x: stop and recap |
 
 Also:
 - **Ask Claude** from anywhere: tap the left arm of the glasses and speak. Claude can look things up in your
@@ -57,7 +57,7 @@ Also:
  G2 glasses ◀── Bluetooth ──▶ Even app on your phone          (runs this web app: src/)
                                      │  HTTPS + your access token
                                      ▼
-                       Cloudflare Worker (worker/)  ──▶  Claude API (summaries, Ask, Listen, gym)
+                       Cloudflare Worker (worker/)  ──▶  Claude API (summaries, Ask, Coach, gym)
                        KV storage for sign-ins           Groq (speech to text)
                        refreshes every 15 min    ──▶  Gmail + Google Calendar (read only), WHOOP,
                                                        news RSS feeds, market prices
@@ -96,11 +96,11 @@ cp .dev.vars.example .dev.vars
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Everything Claude writes | [console.anthropic.com](https://console.anthropic.com) |
 | `APP_TOKEN` | Locks your Worker so only your glasses can use it | Any long random string: `openssl rand -hex 32` |
-| `GROQ_API_KEY` | Voice (Ask, Gym, Listen) | [console.groq.com](https://console.groq.com) |
+| `GROQ_API_KEY` | Voice (Ask, Gym, Coach) | [console.groq.com](https://console.groq.com) |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Calendar and Gmail | Step 4 below |
 | `WHOOP_CLIENT_ID`, `WHOOP_CLIENT_SECRET` | Recovery, sleep, rest timer (optional) | [developer.whoop.com](https://developer.whoop.com) |
 | `GOOGLE_ACCOUNTS` | Which inboxes to read, as `email:tag`. The tag shows next to each inbox item. The first account is your calendar | `me@work.com:wrk,me@gmail.com:gml` |
-| `OWNER_NAME`, `ABOUT_ME` | So Claude knows who "I" is (used by Ask, Listen and News) | `Sam` and `founder of a small design studio` |
+| `OWNER_NAME`, `ABOUT_ME` | So Claude knows who "I" is (used by Ask, Coach and News) | `Sam` and `founder of a small design studio` |
 | `NEWS_INTERESTS` | What the News card favors. Leave empty for AI, startups and VC, music business, wearables and big tech | `climate tech, F1, indie games` |
 | `KV_NAMESPACE_ID` | Where your sign-ins are stored | Step 3 |
 | `SERVER_URL` | Your Worker's address | Step 3 |
@@ -121,14 +121,15 @@ into git-ignored copies of `wrangler.jsonc` and `app.json`, so the committed fil
 ### 4. Connect Google (and WHOOP)
 
 1. In [Google Cloud Console](https://console.cloud.google.com), create a project and enable the
-   **Google Calendar API** and **Gmail API**.
+   **Google Calendar API**, **Gmail API** and **Google Drive API** (Drive is only for the Coach recaps).
 2. Under **OAuth consent screen**, pick **External** (or **Internal** for a Workspace account) and add
    each of your accounts as a test user.
 3. Under **Credentials → Create credentials → OAuth client ID**, choose **Web application** and add this
    redirect URI: `https://<your worker>/auth/google/callback`.
 4. Put the client ID and secret in `.dev.vars`, then run `npm run secrets`.
 5. Open `https://<your worker>/setup?token=<APP_TOKEN>` in your computer's browser (Google blocks
-   sign-in inside the Even app) and click **Connect** for each account. Access is read-only.
+   sign-in inside the Even app) and click **Connect** for each account. Mail and calendar are read-only; Drive only reaches the files
+   the dashboard creates (Coach recaps, in a "Claude Dash recaps" folder of your first account).
 
 WHOOP works the same way, with the redirect URI `https://<your worker>/auth/whoop/callback`.
 
@@ -174,7 +175,7 @@ characters such as `█`.
 
 - Google access is **read-only**: the Worker can't send, delete or change email or events.
 - Email subjects, senders and snippets are sent to the Claude API to write the short summaries.
-- Voice clips go to Groq for transcription and are not stored. Listen keeps only the last 2 minutes in memory.
+- Voice clips go to Groq for transcription and are not stored. The Coach keeps the conversation text in memory only while it runs; when you stop, only Claude's recap is saved (as a Google Doc in a "Claude Dash recaps" folder, plus a copy on your Worker at `/recaps`).
 - Sign-in tokens live in your own Cloudflare KV. Nothing is shared with anyone else.
 
 ## Credits

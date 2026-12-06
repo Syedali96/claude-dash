@@ -2,7 +2,7 @@
 // Add a card: give it an id in settings.ts, then a renderer here.
 import { exerciseKey, type LiftType, liftType } from "./exercises";
 import type { CardId, LoggedSet, Settings } from "./settings";
-import { emailWidget, type Img, micWidget, recoveryWidget, restWidget, sparkWidget, tickStep } from "./widgets";
+import { emailWidget, type Img, recoveryWidget, restWidget, sparkWidget, tickStep } from "./widgets";
 
 export interface AgendaEvent {
   title: string;
@@ -83,6 +83,9 @@ export interface Reader {
   error: string | null;
 }
 
+/** One coaching screen: a title and labeled rows (LEARN, READ, ASK, SAY...). */
+export interface CoachScreen { title: string; rows: [string, string][]; at: number }
+
 export interface DashState {
   settings: Settings;
   now: Date;
@@ -110,15 +113,15 @@ export interface DashState {
     error: string | null;
     streaming?: boolean; // the answer is still arriving
   };
-  listen: {
-    // off: not listening. listening: only the dots. thinking/answer/error: the mic keeps going underneath.
-    phase: "off" | "listening" | "thinking" | "answer" | "error";
-    topic: string;
-    lines: string[]; // the key points, wrapped
-    page: number;
+  coach: {
+    // off: not listening. on: listening; `screen` is the coaching screen, or null for the blank
+    // screen with just a dot. brief: recording your pre-meeting brief. briefing / recapping: waiting
+    // on Claude. recap: the recap after you stopped (the mic is off).
+    phase: "off" | "on" | "brief" | "briefing" | "recapping" | "recap" | "error";
+    screen: CoachScreen | null;
+    pinned: boolean; // a ring tap froze the screen
+    notice: string | null; // a quiet line on the blank screen ("Paused: over $2/hour")
     error: string | null;
-    dot?: number; // which of the three listening dots is lit (animation step)
-    checking?: boolean; // answer shown, still searching the web for a fresh fact
   };
   gym: {
     sets: LoggedSet[];
@@ -729,56 +732,54 @@ function askBody(st: DashState): Body {
   }
 }
 
-// ---------- listen ----------
+// ---------- coach ----------
 
-export const LISTEN_SECONDS = 120; // how far back a tap looks
+const COACH_LABEL = { x: 8, y: 2, w: 74, h: 196 };
+const COACH_TEXT = { x: 84, y: 2, w: 484, h: 196 };
 
-/** Key points as "◆ ..." lines, wrapped under the topic tile. */
-export function listenLines(points: string[], mark = "◆ "): string[] {
-  const cols = colsFor(ANSWER.w, false);
-  return points.flatMap((p) => wrap(`${mark}${p}`, cols, "   "));
-}
-
-export function listenPages(st: DashState): number {
-  return pagesOf(listenGroups(st), answerRows()).length;
-}
-
-/** Keep each wrapped point together on one page. */
-function listenGroups(st: DashState): string[][] {
-  const out: string[][] = [];
-  for (const l of st.listen.lines) {
-    if (l.startsWith("◆") || l.startsWith(">") || !out.length) out.push([l]);
-    else out[out.length - 1].push(l);
+/** Labeled rows as two aligned columns: dim labels on the left, wrapped text on the right (7 rows at most). */
+export function coachColumns(rows: [string, string][]): { labels: string[]; text: string[] } {
+  const cols = colsFor(COACH_TEXT.w, false);
+  const labels: string[] = [];
+  const text: string[] = [];
+  for (const [k, v] of rows) {
+    // One screen, no pages: LEARN gets two lines, every other row one (cut with "...").
+    const max = k === "LEARN" ? 2 : 1;
+    const all = wrap(v, cols);
+    const lines = all.slice(0, max);
+    if (all.length > max) lines[max - 1] = trim(`${lines[max - 1]} ${all[max]}`, cols);
+    labels.push(k, ...lines.slice(1).map(() => ""));
+    text.push(...lines);
   }
-  return out;
+  return { labels, text };
 }
 
-function listenBody(st: DashState): Body {
-  const l = st.listen;
-  switch (l.phase) {
-    case "listening":
-      // A still mic with rings (drawn once, no animation) and "Listening" under it.
-      return {
-        tiles: [box(244, 150, 100, 40, ["Listening"], { border: false, dim: true, capture: true })],
-        images: [micWidget(216, 44)],
-      };
-    case "thinking":
-      return { tiles: [box(ANSWER.x, 2, ANSWER.w, 196, ["Looking into it..."], { border: false, capture: true })] };
-    case "answer": {
-      const p = pagesOf(listenGroups(st), answerRows());
+function coachBody(st: DashState): Body {
+  const c = st.coach;
+  switch (c.phase) {
+    case "brief":
+      return message("Brief me: who you're meeting, their company, and what you want out of it.\n\nTap when you're done (30 seconds at most).");
+    case "briefing":
+      return message("Getting ready...");
+    case "recapping":
+      return message("Writing the recap...");
+    case "error":
+      return message(`${c.error ?? "Something went wrong."}\n\nTap to go back.`);
+    case "on":
+    case "recap": {
+      if (!c.screen) return { tiles: [box(8, 150, 560, 46, [c.notice ?? " "], { border: false, dim: true, capture: true })] };
+      const { labels, text } = coachColumns(c.screen.rows);
       return {
         tiles: [
-          box(8, 2, 560, 42, [trim(l.topic.toUpperCase(), COLS - 2)]),
-          box(ANSWER.x, ANSWER.y, ANSWER.w, ANSWER.h, p[Math.min(l.page, p.length - 1)], { border: false, capture: true }),
+          box(COACH_LABEL.x, COACH_LABEL.y, COACH_LABEL.w, COACH_LABEL.h, labels, { border: false, dim: true }),
+          box(COACH_TEXT.x, COACH_TEXT.y, COACH_TEXT.w, COACH_TEXT.h, text, { border: false, capture: true }),
         ],
       };
     }
-    case "error":
-      return message(`${l.error ?? "Something went wrong."}\n\nStill listening. Tap to go back to the dots.`);
     default:
       return {
-        tiles: [full(["Tap to start listening.", "Then tap any time to learn more about", "what you're talking about.", "",
-          "Uses the last 2 minutes. Nothing is saved."])],
+        tiles: [full(["Ring tap      start listening", "Ring 2x       brief me first (before a meeting)", "Right arm 2x  stop and save the recap", "",
+          "Recaps go to Drive. Stops after 3 min with no words."])],
       };
   }
 }
@@ -831,22 +832,21 @@ export const CARDS: Record<CardId, CardDef> = {
     body: gymBody,
   },
   listen: {
-    title: () => "LISTEN",
+    title: (st) => {
+      const c = st.coach;
+      if (c.screen && (c.phase === "on" || c.phase === "recap")) return `${c.pinned ? "◆ " : ""}${c.screen.title}`;
+      if (c.phase === "brief" || c.phase === "briefing") return "BRIEF ME";
+      return "COACH";
+    },
     tapHint: (st) => {
-      const l = st.listen;
-      if (l.phase === "off") return "tap  start";
-      if (l.phase === "thinking") return "";
-      if (l.phase === "answer") {
-        const n = listenPages(st);
-        const more = l.page + 1 < n;
-        const page = n > 1 ? `${l.page + 1}/${n}   ` : "";
-        if (l.checking) return `${page}checking latest...`;
-        return `${page}${more ? "tap  more   2x  back" : "tap  back"}`;
-      }
-      if (l.phase === "error") return "tap  back   2x  stop";
+      const c = st.coach;
+      if (c.phase === "off") return "ring tap  start   2x  brief me";
+      if (c.phase === "brief") return "tap  done";
+      if (c.phase === "recap" || c.phase === "error") return "tap  close";
+      if (c.phase === "on" && c.screen) return c.pinned ? "ring tap  unpin" : "ring tap  pin";
       return "";
     },
-    body: listenBody,
+    body: coachBody,
   },
   reminders: {
     title: (st) => {
@@ -890,17 +890,19 @@ const SAVED_LABEL_MS = 5 * 60_000; // younger saved data needs no label
 export function footer(st: DashState, current: number): { dots: string; hint: string } {
   const cards = visibleCards(st);
   const id = cards[current] ?? cards[0];
-  // On the Listen card, "● ● ●" in the corner means the mic is still on.
-  const listening = id === "listen" && st.listen.phase !== "off" && !alertFrame(st) && !st.askOpen;
-  const dots = listening ? "● ● ●" : cards.map((_, i) => (i === current ? "●" : "○")).join(" ");
-  if (!st.settings.showHints) return { dots, hint: "" };
+  // On the Coach card a single "●" means the mic is on; on other cards the hint says so.
+  const coachOn = st.coach.phase !== "off" && st.coach.phase !== "recap" && st.coach.phase !== "error";
+  const listening = id === "listen" && coachOn && !alertFrame(st) && !st.askOpen;
+  const dots = listening ? "●" : cards.map((_, i) => (i === current ? "●" : "○")).join(" ");
+  const away = coachOn && id !== "listen" ? "● coach   " : "";
+  if (!st.settings.showHints) return { dots, hint: away.trim() };
   const alert = alertFrame(st);
   if (alert) return { dots, hint: alert.hint };
   if (st.askOpen) return { dots, hint: ASK.tapHint(st) };
   // Last launch's data, still refreshing (or offline): say how old it is instead of the hint.
   const saved = st.saved[id];
-  if (saved && st.now.getTime() - saved > SAVED_LABEL_MS) return { dots, hint: `updated ${clock(new Date(saved), st.settings.use24h)}` };
-  return { dots, hint: CARDS[id].tapHint(st) };
+  if (saved && st.now.getTime() - saved > SAVED_LABEL_MS) return { dots, hint: `${away}updated ${clock(new Date(saved), st.settings.use24h)}` };
+  return { dots, hint: away + CARDS[id].tapHint(st) };
 }
 
 /** Battery levels (0-100) of the glasses and the R1 ring; null until the device reports in. */
