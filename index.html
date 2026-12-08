@@ -79,6 +79,15 @@
       </section>
 
       <section>
+        <h2>Coach: what it knows about you</h2>
+        <small>Used in every conversation. Saved on your server only, never on GitHub.</small>
+        <textarea id="coach-context" rows="8" style="width:100%;margin-top:8px;font-size:13px" placeholder="Who you are, your work, products, prices, usual people you meet..."></textarea>
+        <label for="coach-memory" style="margin-top:10px;display:block">Learned from your conversations</label>
+        <textarea id="coach-memory" rows="6" style="width:100%;font-size:13px" placeholder="Fills in after each conversation, and when you say &quot;remember ...&quot; in a brief (ring 2x on Coach)."></textarea>
+        <div class="row"><small id="coach-ctx-status">Loading...</small><button id="coach-ctx-save">Save</button></div>
+      </section>
+
+      <section>
         <h2>Gym log</h2>
         <div class="row"><label for="rest-heavy">Rest after heavy lifts (squat, bench, deadlift, OHP, rows), seconds</label><input id="rest-heavy" type="number" min="15" max="600" style="max-width:90px" /></div>
         <div class="row"><label for="rest-compound">Rest after other compound lifts, seconds</label><input id="rest-compound" type="number" min="15" max="600" style="max-width:90px" /></div>

@@ -32,7 +32,7 @@ Cloudflare Worker that does the thinking.
 | **Inbox** | Emails waiting on your reply, and threads where you're waiting on someone, with how long | Tap: next page |
 | **Gym** | Voice gym log: say "bench, 185, 8 reps". Edit or undo by voice, ask "what was my last bench?", a rest timer tuned by lift type and WHOOP recovery, and a summary when you say "workout complete" | Tap: talk |
 | **Reminders** | Today's iPhone reminders (hidden when there are none) | Tap: next page |
-| **Coach** | Listens to a conversation and, at key moments (a question to you, pushback, jargon, a number, a new topic), shows one screen: something technical to LEARN, a READ on the other person, a question to ASK and a line to SAY. Claude Opus writes it in about 4 to 8 seconds, and a web search can sharpen it. Before a meeting you can brief it by voice. When you stop, a recap is saved to Google Drive. Transcripts are never stored | Ring tap: start, then pin. Ring 2x: brief. Right arm 2x: stop and recap |
+| **Coach** | Listens to a conversation and, at key moments (a question to you, pushback, jargon, a number, a new topic), shows one screen: something technical to LEARN, a question to ASK and a line to SAY, written the way you'd say them. Claude Opus writes it in about 4 to 8 seconds, and a web search can sharpen it. It knows what you wrote about yourself in phone settings, and it keeps short notes from each conversation (capped at 6 KB so it stays cheap). Before a meeting you can brief it by voice, or say "remember ..." to save a fact for good. When you stop, a recap is saved to Google Drive. Transcripts are never stored | Ring tap: start, then pin. Ring 2x: brief. Right arm 2x: stop and recap |
 
 Also:
 - **Ask Claude** from anywhere: tap the left arm of the glasses and speak. Claude can look things up in your
@@ -175,7 +175,7 @@ characters such as `█`.
 
 - Google access is **read-only**: the Worker can't send, delete or change email or events.
 - Email subjects, senders and snippets are sent to the Claude API to write the short summaries.
-- Voice clips go to Groq for transcription and are not stored. The Coach keeps the conversation text in memory only while it runs; when you stop, only Claude's recap is saved (as a Google Doc in a "Claude Dash recaps" folder, plus a copy on your Worker at `/recaps`).
+- Voice clips go to Groq for transcription and are not stored. The Coach keeps the conversation text in memory only while it runs; when you stop, only Claude's recap is saved (as a Google Doc in a "Claude Dash recaps" folder, plus a copy on your Worker at `/recaps`), and a few short notes from it are added to the Coach's memory on your Worker (you can read and edit them in phone settings).
 - Sign-in tokens live in your own Cloudflare KV. Nothing is shared with anyone else.
 
 ## Credits

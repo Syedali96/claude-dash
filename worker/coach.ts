@@ -2,7 +2,7 @@
 // (silence dropped) to /api/coach/transcribe and keeps the text. After each chunk it asks
 // /api/coach/tick: a fast model checks whether the newest words are a key moment (a
 // question to you, pushback, a term or number worth decoding, a new topic). Only then
-// does Opus write one screen (TOPIC / LEARN / READ / ASK / SAY), streamed line by line,
+// does Opus write one screen (TOPIC / LEARN / ASK / SAY), streamed line by line,
 // and a web search may sharpen LEARN a few seconds later.
 // /api/coach/brief turns a spoken pre-meeting brief + the calendar event into context,
 // and /api/coach/recap writes the recap when you stop (saved to Drive, or here if Drive
@@ -19,7 +19,7 @@ const MIN_AUDIO = 16_000 * 2 * 0.8; // under 0.8 s of speech isn't worth sending
 
 // $ per million tokens (Nov 2026), and per web search, to keep each session under its budget.
 const PRICE: Record<string, { in: number; out: number; read: number; write: number }> = {
-  [MODEL]: { in: 4, out: 20, read: 0.2, write: 5 },
+  [MODEL]: { in: 4, out: 20, read: 0.4, write: 8 }, // write at the 1 h cache rate
   [GATE_MODEL]: { in: 0.1, out: 0.5, read: 0.01, write: 0.125 },
 };
 const SEARCH_PRICE = 0.01;
@@ -44,10 +44,77 @@ export function costOf(model: string, u: Usage | null | undefined): number {
 const textOf = (content: { type: string; text?: string }[]) => content.flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("");
 const nowLine = (form: FormData) => `(Now: ${form.get("now") ?? new Date().toISOString()}, time zone ${form.get("timeZone") || "America/New_York"})`;
 
-/** Who you are and what your company does (COACH_CONTEXT secret), plus this conversation's brief. */
-function contextBlock(env: Env, session: string): string {
+// ---------- what Coach always knows ----------
+// Two notes in KV (private, never in git): `coach:context` is what you wrote about yourself
+// (edited in phone settings), and `coach:memory` is short notes Coach learned: facts you said with
+// "remember ..." in a brief, plus what each recap taught it, merged and capped so it stays cheap.
+const CONTEXT_KEY = "coach:context";
+const MEMORY_KEY = "coach:memory";
+const MEMORY_MAX = 6000; // characters (~1.5k tokens) of learned notes, oldest dropped first
+const CONTEXT_MAX = 200_000;
+
+async function savedContext(env: Env): Promise<string> {
+  const [base, memory] = await Promise.all([env.TOKENS.get(CONTEXT_KEY), env.TOKENS.get(MEMORY_KEY)]);
+  const about = base?.trim() || env.COACH_CONTEXT?.trim() || "";
   const parts = [];
-  if (env.COACH_CONTEXT?.trim()) parts.push(`About ${ownerName(env)}'s work (use only when relevant):\n${env.COACH_CONTEXT.trim()}`);
+  if (about) parts.push(`About ${ownerName(env)} and their work (use only when relevant):\n${about}`);
+  if (memory?.trim()) parts.push(`Notes learned from ${ownerName(env)}'s past conversations (newest last):\n${memory.trim()}`);
+  return parts.join("\n\n");
+}
+
+/** Keeps the newest bullets that fit in MEMORY_MAX. */
+function capMemory(text: string): string {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  while (lines.join("\n").length > MEMORY_MAX && lines.length > 1) lines.shift();
+  return lines.join("\n").slice(-MEMORY_MAX);
+}
+
+async function remember(env: Env, fact: string): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10);
+  const old = (await env.TOKENS.get(MEMORY_KEY)) ?? "";
+  await env.TOKENS.put(MEMORY_KEY, capMemory(`${old}\n- ${fact} (${day})`));
+}
+
+/** GET: {context, memory}. POST JSON {context?, memory?}: replaces whichever is given. */
+export async function coachContext(req: Request, env: Env): Promise<Record<string, unknown>> {
+  if (req.method === "POST") {
+    const body = (await req.json().catch(() => ({}))) as { context?: unknown; memory?: unknown };
+    if (typeof body.context === "string") await env.TOKENS.put(CONTEXT_KEY, body.context.slice(0, CONTEXT_MAX));
+    if (typeof body.memory === "string") await env.TOKENS.put(MEMORY_KEY, capMemory(body.memory));
+  }
+  const [context, memory] = await Promise.all([env.TOKENS.get(CONTEXT_KEY), env.TOKENS.get(MEMORY_KEY)]);
+  return { context: context ?? env.COACH_CONTEXT ?? "", memory: memory ?? "", memoryMax: MEMORY_MAX };
+}
+
+const learnSystem = (env: Env) => `You keep ${ownerIntro(env)}'s running notes for a conversation coach on smart glasses.
+You get the current notes and the recap of a conversation that just ended. Return the full updated notes:
+- Add only durable facts that will help in future conversations: people (name, role, company, what they care
+  about), companies, deals, prices and numbers, commitments, and ${ownerName(env)}'s own preferences.
+- Skip one-off small talk and anything already covered. Merge duplicates, and when a fact changed, keep only the new one.
+- One fact per line starting with "- ", short, keep the (YYYY-MM-DD) date on each line; oldest first.
+- At most ${MEMORY_MAX} characters in total: when over, drop the least useful old lines.
+Reply with the notes only. If nothing is worth keeping, return the current notes unchanged.`;
+
+/** After a recap: fold what was learned into the notes (Haiku, about a tenth of a cent). */
+async function learnFrom(env: Env, recap: string, day: string): Promise<void> {
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+  const old = (await env.TOKENS.get(MEMORY_KEY)) ?? "";
+  const r = await client.beta.messages.create({
+    model: GATE_MODEL,
+    max_tokens: 3000,
+    thinking: { type: "disabled" },
+    output_config: { effort: "low" },
+    system: learnSystem(env),
+    messages: [{ role: "user", content: `Current notes:\n${old || "(none yet)"}\n\nRecap of today's conversation (${day}):\n${recap.slice(0, 12_000)}` }],
+  });
+  const next = textOf(r.content).trim();
+  if (next && next.split("\n").some((l) => l.trim().startsWith("-"))) await env.TOKENS.put(MEMORY_KEY, capMemory(next));
+}
+
+/** The saved context plus this conversation's brief. */
+function contextBlock(saved: string, env: Env, session: string): string {
+  const parts = [];
+  if (saved) parts.push(saved);
   if (session.trim()) parts.push(`This conversation (from ${ownerName(env)}'s brief and calendar):\n${session.trim()}`);
   return parts.join("\n\n");
 }
@@ -104,20 +171,23 @@ ${ownerName(env)} already follows the conversation, so never summarize it: give 
 Reply in exactly this plain-text format, nothing else:
 TOPIC: <2 to 4 words naming the specific subject>
 LEARN: <the technical fact, mechanism, norm or number behind what was just said, that a smart outsider wouldn't know, at most 90 characters>
-READ: <what the other person seems to care about, want or be hinting at, at most 45 characters>
-ASK: <one sharp question to ask now, at most 45 characters, or NONE when asking now would be awkward or premature>
-SAY: <a strong line to say back, in double quotes, at most 50 characters>
+ASK: <one question to ask them now, written exactly as ${ownerName(env)} would say it out loud, at most 50 characters, or NONE when asking now would be awkward or premature>
+SAY: <a line ${ownerName(env)} can say back right now, in their own speaking voice, at most 55 characters, no quotes>
 SEARCH: <a short web search query when a named company, person or product, or recent figures, would sharpen LEARN; otherwise NONE>
 
 Rules: blunt and specific, no hedging, no generic advice ("build rapport", "ask open questions"). Work in any field:
 decode whatever industry they're in. Prefer concrete numbers, named mechanisms and industry norms. ASK only when the
 timing is right (they finished a point, something was vague, a number begs a follow-up). If the newest words were a
-question or pushback aimed at ${ownerName(env)}, SAY must answer it well. No markdown, no emoji.`;
+question or pushback aimed at ${ownerName(env)}, SAY must answer it well.
+ASK and SAY are read at a glance mid-conversation and spoken straight away, so write them the way a person talks:
+first person, plain everyday words, contractions, one short sentence, easy to say in one breath. No jargon or
+acronyms they'd have to decode, no symbols like "~", "/", "→" or "x", numbers written the way you'd say them
+("about twelve months", "20 percent"). Example SAY: That's a strong number, what's driving it? No markdown, no emoji.`;
 
 const enrichSystem = `Search the web once, then improve one coaching screen for a live conversation. Reply with exactly
 these two lines, nothing else:
 LEARN: > <a sharper, specific fact from the search, at most 86 characters, with a number or date if possible>
-ASK: <a better question informed by what you found, at most 45 characters>
+ASK: <a better question informed by what you found, written the way a person says it out loud, plain words, at most 50 characters>
 Write KEEP instead of a line's text when the existing line is as good. Use the most recent figures as of "Now" and
 name the period. Plain text, no links, no markdown.`;
 
@@ -126,7 +196,7 @@ name the period. Plain text, no links, no markdown.`;
  * topic and shownFor (seconds the current screen has been up; -1 = blank), force=1 (you asked for
  * one now), search=1 (a web search is allowed), gate=haiku|opus (for measuring), now, timeZone.
  * Streams plain text: "KIND: <kind> <same|new>", then (if it's time for a screen) the TOPIC / LEARN /
- * READ / ASK / SAY / SEARCH lines, then maybe "LEARN: > ..." / "ASK: ..." from the search, and last
+ * ASK / SAY / SEARCH lines, then maybe "LEARN: > ..." / "ASK: ..." from the search, and last
  * "COST: <dollars>". KIND: wait = a moment, but the current screen is too new to replace.
  */
 export async function coachTick(req: Request, env: Env): Promise<Response> {
@@ -172,8 +242,13 @@ export async function coachTick(req: Request, env: Env): Promise<Response> {
       } else await write("KIND: tap new\n");
 
       const why = force ? `${ownerName(env)} tapped for a screen now.` : `Key moment: ${kind}${same && topic ? ` (same subject as "${topic}": keep TOPIC, refresh the lines with the newest info)` : ""}.`;
-      const context = contextBlock(env, session);
-      const system = [{ type: "text" as const, text: screenSystem(env) + (context ? `\n\n${context}` : ""), cache_control: { type: "ephemeral" as const } }];
+      // The saved context is big (~20k tokens) and the same every time, so it sits in the cached part.
+      // 1 h cache: the first screen pays ~$0.16 to write it, later ones ~$0.01 even with long gaps.
+      const saved = await savedContext(env);
+      const system = [
+        { type: "text" as const, text: screenSystem(env) + (saved ? `\n\n${saved}` : ""), cache_control: { type: "ephemeral" as const, ttl: "1h" as const } },
+        ...(session.trim() ? [{ type: "text" as const, text: contextBlock("", env, session) }] : []),
+      ];
       const messages = [{ role: "user" as const, content: `${nowLine(form)}\n${why}\n\nTranscript (last ~2 minutes):\n${recent.slice(-6000)}\n\nNewest words:\n${latest}` }];
       // Opus writes the screen (~4-8 s after the chunk). draft=1 adds a Haiku draft that shows ~1-2 s in and
       // is then replaced (measured Dec 6; off by default because it was sometimes wrong for those seconds).
@@ -269,6 +344,12 @@ export async function coachBrief(req: Request, env: Env): Promise<Record<string,
   const cal = ev
     ? `${ev.title}, ${ev.when}${ev.attendees.length ? `, with ${ev.attendees.join(", ")}` : ""}${ev.description ? `. Notes: ${ev.description}` : ""}`
     : "";
+  // "Remember ..." saves a fact for every future conversation instead of briefing this one.
+  const fact = /^\s*remember\b[\s,:.-]*(?:that\s+)?(.+)$/is.exec(brief)?.[1]?.trim();
+  if (fact) {
+    await remember(env, fact);
+    return { title: "REMEMBERED", rows: [["SAVED", fact], ["", "Used in every conversation from now on."]], context: cal ? `Calendar: ${cal}` : "", heard: brief, cost: 0 };
+  }
   // Starting in person (no brief): just carry the calendar event, no Claude call.
   if (!brief) return { context: cal ? `Calendar: ${cal}` : "", heard: "", cost: 0 };
 
@@ -279,7 +360,7 @@ export async function coachBrief(req: Request, env: Env): Promise<Record<string,
     output_config: { effort: "low" },
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
-    system: briefSystem(env) + (env.COACH_CONTEXT?.trim() ? `\n\nAbout ${ownerName(env)}'s work:\n${env.COACH_CONTEXT.trim()}` : ""),
+    system: [{ type: "text", text: briefSystem(env) + (await savedContext(env).then((c) => (c ? `\n\n${c}` : ""))), cache_control: { type: "ephemeral" } }],
     tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 2 }],
     messages: [{ role: "user", content: `${nowLine(form)}\nSpoken brief: ${brief}\nCalendar event: ${cal || "none"}` }],
   });
@@ -326,7 +407,7 @@ function mdToHtml(md: string): string {
 }
 
 /** Form: transcript (the whole conversation), session (brief context), minutes, now, timeZone. */
-export async function coachRecap(req: Request, env: Env): Promise<Record<string, unknown>> {
+export async function coachRecap(req: Request, env: Env, ctx?: ExecutionContext): Promise<Record<string, unknown>> {
   const form = await req.formData();
   const transcript = String(form.get("transcript") ?? "").trim();
   const minutes = Math.max(1, Math.round(Number(form.get("minutes") ?? 0)));
@@ -338,7 +419,7 @@ export async function coachRecap(req: Request, env: Env): Promise<Record<string,
     output_config: { effort: "medium" },
     betas: ["server-side-fallback-2026-07-01"],
     fallbacks: "default",
-    system: recapSystem(env) + (contextBlock(env, String(form.get("session") ?? "")) ? `\n\n${contextBlock(env, String(form.get("session") ?? ""))}` : ""),
+    system: recapSystem(env) + ((c) => (c ? `\n\n${c}` : ""))(contextBlock(await savedContext(env), env, String(form.get("session") ?? ""))),
     messages: [{ role: "user", content: `${nowLine(form)}\nLength: about ${minutes} min\n\nTranscript:\n${transcript.slice(-150_000)}` }],
   });
   const msg = await stream.finalMessage();
@@ -359,6 +440,9 @@ export async function coachRecap(req: Request, env: Env): Promise<Record<string,
     console.error("recap drive", e);
     return null;
   });
+  // Learn from it in the background so the recap shows right away.
+  const learning = learnFrom(env, md || out, day).catch((e) => console.error("coach learn", e));
+  if (ctx) ctx.waitUntil(learning); else await learning;
   return { title, minutes, rows, saved: link ? "drive" : "server", link: link ?? "", cost: costOf(MODEL, msg.usage as Usage) };
 }
 
