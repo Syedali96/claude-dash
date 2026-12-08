@@ -152,11 +152,19 @@ export default {
   // Every 15 minutes (see "triggers" in wrangler.jsonc): rebuild the inbox, news and WHOOP
   // so the glasses always get a ready copy. Claude only re-runs when something changed.
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    // Each job saves to KV, and the free plan allows 1,000 writes a day (96 runs x 4 jobs was ~500).
+    // So: nothing overnight, markets only while the US market is open, WHOOP every other run.
+    // The glasses still refresh anything stale when they ask, so nothing goes out of date.
+    const et = new Date(new Date(_event.scheduledTime).toLocaleString("en-US", { timeZone: "America/New_York" }));
+    const mins = et.getHours() * 60 + et.getMinutes();
+    if (mins < 6 * 60) return; // midnight to 6 AM Eastern
+    const weekday = et.getDay() >= 1 && et.getDay() <= 5;
+    const marketOpen = weekday && mins >= 9 * 60 + 30 && mins <= 16 * 60 + 15;
     const jobs: [string, () => Promise<unknown>][] = [
       ["inbox", () => (env.ANTHROPIC_API_KEY ? inbox(env, true) : Promise.resolve())],
       ["news", () => news(env)],
-      ["whoop", () => whoopToday(env, undefined, true)],
-      ["markets", () => markets(env)],
+      ...(et.getMinutes() < 15 || (et.getMinutes() >= 30 && et.getMinutes() < 45) ? [["whoop", () => whoopToday(env, undefined, true)] as [string, () => Promise<unknown>]] : []),
+      ...(marketOpen ? [["markets", () => markets(env)] as [string, () => Promise<unknown>]] : []),
     ];
     ctx.waitUntil(Promise.all(jobs.map(([name, run]) => run().catch((e) => console.error("cron", name, e)))));
   },
