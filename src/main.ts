@@ -1034,7 +1034,7 @@ function parseTick(text: string, done: boolean) {
     else if (k === "SEARCH") r.search = v;
     else if (k === "COST") r.cost += Number(v) || 0;
     else if (k === "ERROR") r.error = v;
-    else if (["LEARN", "READ", "ASK", "SAY"].includes(k) && r.topic) {
+    else if (["LEARN", "ASK", "SAY"].includes(k) && r.topic) {
       if (/^none$/i.test(v)) r.rows.delete(k);
       else r.rows.set(k, v);
     }
@@ -1042,7 +1042,7 @@ function parseTick(text: string, done: boolean) {
   return r;
 }
 
-const ROW_ORDER = ["LEARN", "READ", "ASK", "SAY"];
+const ROW_ORDER = ["LEARN", "ASK", "SAY"];
 
 /** Ask the server whether this is a key moment; if so, show the screen as it streams in. */
 async function coachTick(latest: string, force = false) {
@@ -1195,9 +1195,8 @@ async function coachDevTest() {
     lastWordsAt = Date.now() + 3_600_000; // no silent stop while you look at it
     st.coach = { phase: "on", pinned: false, notice: null, error: null, screen: { title: "SERIES A · CAC PAYBACK", at: Date.now() + 3_600_000, rows: [
       ["LEARN", "Series A investors want payback under ~12 mo; at 14, each customer takes over a year to earn back"],
-      ["READ", "Proud of growth, guarded on unit costs"],
-      ["ASK", "Is the 14 months sales cycle or pricing?"],
-      ["SAY", "\"So the round buys down CAC, not just growth?\""],
+      ["ASK", "Is that 14 months from sales or pricing?"],
+      ["SAY", "So the new money speeds up payback, right?"],
     ] } };
     return;
   }
@@ -1414,8 +1413,10 @@ const phone = mountPhoneUI(st.settings, {
     current = Math.min(current, visibleCards(st).length - 1);
     await saveSettings(bridge, s);
     await render(true); // brightness or layout settings may have changed
-    if (serverChanged) { refreshAgenda(); refreshInbox(); refreshWhoop(); refreshReminders(); }
+    if (serverChanged) { refreshAgenda(); refreshInbox(); refreshWhoop(); refreshReminders(); phone.reloadCoachContext(); }
   },
+  loadCoachContext: () => api(st.settings, "/api/coach/context"),
+  saveCoachContext: (v) => api(st.settings, "/api/coach/context", { method: "POST", body: JSON.stringify(v) }),
   onGesture: (g) => handle(g),
   async onGymUndo() {
     st.gym.sets = st.gym.sets.slice(0, -1);
@@ -1443,6 +1444,7 @@ async function boot() {
     [st.settings, st.gym.sets] = await Promise.all([loadSettings(bridge), loadGym(bridge)]);
     restore(await loadSnapshot<Snapshot>(bridge));
     phone.sync(st.settings);
+    phone.reloadCoachContext();
     phone.showGym(st.gym.sets);
     bridge.onEvenHubEvent(async (ev) => {
       if (ev.audioEvent) {

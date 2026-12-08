@@ -3,7 +3,7 @@
 import { ask } from "./ask";
 import { alerts, inbox } from "./gmail";
 import { gymCommand, parseSet } from "./gym";
-import { coachBrief, coachRecap, coachTick, coachTranscribe, recapList } from "./coach";
+import { coachBrief, coachContext, coachRecap, coachTick, coachTranscribe, recapList } from "./coach";
 import { article, markets, news } from "./news";
 import { bedtime, finishWhoop, startWhoop, whoopConnected, whoopTip, whoopToday } from "./whoop";
 import { type AccountKey, accounts, agenda, finishAuth, isConnected, startAuth } from "./google";
@@ -119,7 +119,9 @@ export default {
           return json(await coachBrief(req, env));
         case "/api/coach/recap":
           if (req.method !== "POST") return json({ error: "POST only" }, 405);
-          return json(await coachRecap(req, env));
+          return json(await coachRecap(req, env, ctx));
+        case "/api/coach/context":
+          return json(await coachContext(req, env));
         case "/recaps":
           return recapsPage(env);
         case "/api/markets":

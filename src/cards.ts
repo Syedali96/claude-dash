@@ -83,7 +83,7 @@ export interface Reader {
   error: string | null;
 }
 
-/** One coaching screen: a title and labeled rows (LEARN, READ, ASK, SAY...). */
+/** One coaching screen: a title and labeled rows (LEARN, ASK, SAY...). */
 export interface CoachScreen { title: string; rows: [string, string][]; at: number }
 
 export interface DashState {

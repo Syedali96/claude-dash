@@ -10,6 +10,8 @@ interface Hooks {
   onChange(s: Settings): void;
   onGesture(g: Gesture): void;
   onGymUndo(): void;
+  loadCoachContext(): Promise<{ context: string; memory: string; memoryMax: number }>;
+  saveCoachContext(v: { context: string; memory: string }): Promise<{ context: string; memory: string; memoryMax: number }>;
 }
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -89,9 +91,28 @@ export function mountPhoneUI(initial: Settings, hooks: Hooks) {
     b.addEventListener("click", () => hooks.onGesture(b.dataset.g as Gesture)),
   );
 
+  // Coach context lives on the server (it's big and private), not in the phone's settings.
+  const ctxStatus = (c: { context: string; memory: string; memoryMax: number }, note = "") => {
+    $<HTMLTextAreaElement>("#coach-context").value = c.context;
+    $<HTMLTextAreaElement>("#coach-memory").value = c.memory;
+    const kb = (n: number) => `${Math.max(1, Math.round(n / 1000))} KB`;
+    $("#coach-ctx-status").textContent = `${note}About you: ${kb(c.context.length)} · learned: ${kb(c.memory.length)} of ${kb(c.memoryMax)}`;
+  };
+  const loadCtx = () => hooks.loadCoachContext().then((c) => ctxStatus(c)).catch((e) => { $("#coach-ctx-status").textContent = `Couldn't load: ${e instanceof Error ? e.message : "server error"}`; });
+  $("#coach-ctx-save").addEventListener("click", async () => {
+    $("#coach-ctx-status").textContent = "Saving...";
+    try {
+      ctxStatus(await hooks.saveCoachContext({ context: $<HTMLTextAreaElement>("#coach-context").value, memory: $<HTMLTextAreaElement>("#coach-memory").value }), "Saved. ");
+    } catch (e) {
+      $("#coach-ctx-status").textContent = `Not saved: ${e instanceof Error ? e.message : "server error"}`;
+    }
+  });
+  loadCtx();
+
   fill();
 
   return {
+    reloadCoachContext: loadCtx,
     sync(next: Settings) { s = structuredClone(next); fill(); },
     showGym(sets: LoggedSet[]) {
       // Last 14 days, newest first, grouped by day and exercise.
